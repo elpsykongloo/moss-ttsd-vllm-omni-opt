@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PYTHON_ENV=".venv-moss"                    # Project-local Python environment.
+CONCURRENCY=1                             # Integer in 1..256.
+REQUESTS=1                                # Positive number of test requests. Set to 256 for a load test.
+LANGUAGE="CN"                             # CN or EN. A source record overrides this value.
+DIALOGUE=true                             # true or false. Enable both speakers in the synthetic sample.
+ALIGN=true                                # true or false. Run ForcedAlign after TTS.
+INPUT_JSONL=""                            # Empty uses synthetic text. Otherwise use a distilled JSONL path.
+RECORD_INDEX=0                            # Nonnegative source row index, used when INPUT_JSONL is set.
+MAX_NEW_TOKENS=4096                       # Integer in 1..4096.
+TTS_URL="http://127.0.0.1:8091"             # Base URL of the running MOSS service.
+ALIGN_URL="http://127.0.0.1:8092"           # Base URL of the running ForcedAlign service.
+MODEL_NAME="moss-ttsd"                     # Model name exposed by the TTS service.
+REFERENCE_ROOT="data/tts-references"       # Directory containing references.json and audio.
+OUTPUT_ROOT=".cache/moss-tts/smoke"        # Project-local directory retaining smoke-test audio and reports.
+REQUEST_TIMEOUT_SECONDS=900               # Positive HTTP request timeout in seconds.
+
+project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$project_root/scripts/project_env.sh"
+cd "$project_root"
+if (($# != 0)); then
+  printf 'Edit the configuration in %s. No arguments are accepted.\n' "$0" >&2
+  exit 2
+fi
+options=()
+case "$DIALOGUE" in
+  true) options+=(--dialogue) ;;
+  false) options+=(--no-dialogue) ;;
+  *) printf 'DIALOGUE must be true or false.\n' >&2; exit 2 ;;
+esac
+case "$ALIGN" in
+  true) options+=(--align) ;;
+  false) options+=(--no-align) ;;
+  *) printf 'ALIGN must be true or false.\n' >&2; exit 2 ;;
+esac
+if [[ -n "$INPUT_JSONL" ]]; then
+  options+=(--input-jsonl "$INPUT_JSONL")
+fi
+exec "$project_root/$PYTHON_ENV/bin/python" -m src.moss_service_smoke \
+  --concurrency "$CONCURRENCY" --requests "$REQUESTS" --language "$LANGUAGE" \
+  --record-index "$RECORD_INDEX" --max-new-tokens "$MAX_NEW_TOKENS" \
+  --tts-url "$TTS_URL" --align-url "$ALIGN_URL" --model-name "$MODEL_NAME" \
+  --reference-root "$REFERENCE_ROOT" --output-root "$OUTPUT_ROOT" \
+  --request-timeout-seconds "$REQUEST_TIMEOUT_SECONDS" "${options[@]}"

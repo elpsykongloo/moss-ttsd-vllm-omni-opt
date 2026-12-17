@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ulimit -n 65536 2>/dev/null || true
+project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$project_root/scripts/project_env.sh"
+
+# Runtime defaults. Edit this section or pass env overrides before starting a run.
+PYTHON_ENV=".venv-moss"                          # Project-local Python environment.
+INPUT_ROOT="data"                               # Directory containing distilled dataset folders.
+DATASETS=()                                     # Empty means all. Example: ("medlineplus" "HuggingFaceFW--finewiki").
+OUTPUT_ROOT="chunkwise_data"                     # Writes standard/<dataset>.jsonl and reports/ below this directory.
+REFERENCE_ROOT="data/tts-references"              # Directory containing references.json and registered audio.
+SPEAKER_TWO_CN_REFERENCE_ID="${SPEAKER_TWO_CN_REFERENCE_ID:-speaker-two-cn}" # Fixed Chinese assistant voice.
+SPEAKER_TWO_EN_REFERENCE_ID="${SPEAKER_TWO_EN_REFERENCE_ID:-speaker-two-en}" # Fixed English assistant voice.
+TEMPORARY_ROOT="${TEMPORARY_ROOT:-/tmp/moss_chunkwise_opt}" # Fast local temporary audio staging directory.
+DEPLOYMENT_CONFIG="${DEPLOYMENT_CONFIG:-configs/moss-ttsd-1gpu-opt.yaml}" # Deployment config used in provenance fingerprints.
+CONCURRENCY="${CONCURRENCY:-1024}"               # Integer in 1..4096 for each service pool (8x128 for 8x H200).
+TTS_URL="${TTS_URL:-http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1:8102,http://127.0.0.1:8103,http://127.0.0.1:8104,http://127.0.0.1:8105,http://127.0.0.1:8106,http://127.0.0.1:8107}" # Base URL(s) of the running MOSS service (8x1-GPU default).
+ALIGN_URL="${ALIGN_URL:-http://127.0.0.1:8092}"  # Base URL(s) of the running ForcedAlign service.
+REF_AUDIO_MODE="${REF_AUDIO_MODE:-file}"         # file (fast local URI) or base64.
+RETAIN_AUDIO="${RETAIN_AUDIO:-false}"            # Set true to retain lossless 24 kHz PCM_16 FLAC under standard/audio/.
+MODEL_NAME="moss-ttsd"                            # Model name exposed by the TTS service.
+FLUSH_EVERY="${FLUSH_EVERY:-64}"                 # Positive record count per fsync batch.
+MAX_NEW_TOKENS=4096                              # Positive codec frame limit accepted by the deployed TTS model.
+TTS_TEMPERATURE="${TTS_TEMPERATURE:-1.1}"        # Positive backbone temperature (Arm D official MOSS-TTSD default).
+TTS_TOP_P="${TTS_TOP_P:-0.9}"                    # Nucleus probability in (0, 1].
+TTS_TOP_K="${TTS_TOP_K:-50}"                     # Positive candidate count for backbone sampling.
+AUDIO_TEMPERATURE="${AUDIO_TEMPERATURE-1.1}"      # Audio-head temperature (Arm D default; set empty to inherit YAML).
+AUDIO_TOP_P="${AUDIO_TOP_P-0.9}"                  # Audio-head nucleus probability in (0, 1] (set empty to inherit YAML).
+AUDIO_TOP_K="${AUDIO_TOP_K-50}"                   # Audio-head top-k candidate count (set empty to inherit YAML).
+AUDIO_REPETITION_PENALTY="${AUDIO_REPETITION_PENALTY-1.1}" # Per-request audio-head repetition penalty (Arm D default; empty inherits YAML).
+MAX_ALIGNMENT_SECONDS=300                        # Positive audio duration limit in seconds.
+REQUEST_TIMEOUT_SECONDS=1800                     # Positive HTTP request timeout in seconds.
+RETRY_ATTEMPTS=3                                 # Positive total attempts per record.
+RETRY_DELAY_SECONDS=1                            # Nonnegative base delay. Attempt N waits N times this value.
+STALE_RUN_AGE_SECONDS=600                         # Positive age before abandoned run directories are removed.
+CLEANUP_INTERVAL_SECONDS=600                      # Positive interval for deleting committed audio in seconds.
+
+cd "$project_root"
+if (($# != 0)); then
+  printf 'Usage: %s\n' "$0" >&2
+  exit 2
+fi
+case "$RETAIN_AUDIO" in
+  true)  RETAIN_AUDIO_FLAG="--retain-audio" ;;
+  false) RETAIN_AUDIO_FLAG="--no-retain-audio" ;;
+  *)
+    printf 'Invalid RETAIN_AUDIO=%q (must be true or false)\n' "$RETAIN_AUDIO" >&2
+    exit 2
+    ;;
+esac
+AUDIO_SAMPLING_ARGS=()
+[[ -n "$AUDIO_TEMPERATURE" ]] && AUDIO_SAMPLING_ARGS+=(--audio-temperature "$AUDIO_TEMPERATURE")
+[[ -n "$AUDIO_TOP_P" ]] && AUDIO_SAMPLING_ARGS+=(--audio-top-p "$AUDIO_TOP_P")
+[[ -n "$AUDIO_TOP_K" ]] && AUDIO_SAMPLING_ARGS+=(--audio-top-k "$AUDIO_TOP_K")
+[[ -n "$AUDIO_REPETITION_PENALTY" ]] && AUDIO_SAMPLING_ARGS+=(--audio-repetition-penalty "$AUDIO_REPETITION_PENALTY")
+exec "$project_root/$PYTHON_ENV/bin/python" -m src.moss_chunkwise \
+  --input-root "$INPUT_ROOT" \
+  --datasets "${DATASETS[@]}" \
+  --output-path "$OUTPUT_ROOT" \
+  --reference-root "$REFERENCE_ROOT" \
+  --speaker-two-cn-reference-id "$SPEAKER_TWO_CN_REFERENCE_ID" \
+  --speaker-two-en-reference-id "$SPEAKER_TWO_EN_REFERENCE_ID" \
+  --temporary-root "$TEMPORARY_ROOT" \
+  --deployment-config "$DEPLOYMENT_CONFIG" \
+  --concurrency "$CONCURRENCY" \
+  --tts-url "$TTS_URL" \
+  --align-url "$ALIGN_URL" \
+  --ref-audio-mode "$REF_AUDIO_MODE" \
+  "$RETAIN_AUDIO_FLAG" \
+  --model-name "$MODEL_NAME" \
+  --flush-every "$FLUSH_EVERY" \
+  --max-new-tokens "$MAX_NEW_TOKENS" \
+  --tts-temperature "$TTS_TEMPERATURE" --tts-top-p "$TTS_TOP_P" --tts-top-k "$TTS_TOP_K" \
+  "${AUDIO_SAMPLING_ARGS[@]}" \
+  --max-alignment-seconds "$MAX_ALIGNMENT_SECONDS" \
+  --request-timeout-seconds "$REQUEST_TIMEOUT_SECONDS" \
+  --retry-attempts "$RETRY_ATTEMPTS" \
+  --retry-delay-seconds "$RETRY_DELAY_SECONDS" \
+  --stale-run-age-seconds "$STALE_RUN_AGE_SECONDS" \
+  --cleanup-interval-seconds "$CLEANUP_INTERVAL_SECONDS"

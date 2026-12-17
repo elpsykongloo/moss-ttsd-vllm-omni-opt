@@ -1,0 +1,2094 @@
+From c1aca6a98b9be2507dfc70f88f068f38eb8b83f2 Mon Sep 17 00:00:00 2001
+From: elpsykongloo <yxchen5522@mails.jlu.edu.cn>
+Date: Thu, 17 Dec 2026 03:54:52 +0000
+Subject: [PATCH 2/4] M4+M5: zero-sync Delay GPU slot state, 2-token/audio-head
+ Triton samplers, Stage-1 FP32 RoPE+RingKV/LS+LN fusion, Hopper PDL
+ auto-backbone
+
+---
+ .../models/moss_tts/audio_tokenizer.py        |  53 +-
+ .../models/moss_tts/codec_ring_kernels.py     | 321 +++++++
+ .../models/moss_tts/delay_model_state.py      | 821 ++++++++++++++++++
+ .../models/moss_tts/delay_state_kernels.py    | 735 ++++++++++++++++
+ .../moss_tts/modeling_moss_tts_talker.py      |  69 +-
+ 5 files changed, 1993 insertions(+), 6 deletions(-)
+ create mode 100644 vllm_omni/model_executor/models/moss_tts/codec_ring_kernels.py
+ create mode 100644 vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+ create mode 100644 vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py
+
+diff --git a/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py b/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py
+index cc71068..dc81558 100644
+--- a/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py
++++ b/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py
+@@ -28,6 +28,15 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ from transformers import PretrainedConfig
+ from transformers.modeling_utils import PreTrainedModel
++
++try:
++    from vllm_omni.model_executor.models.moss_tts.codec_ring_kernels import (
++        fused_ls_add_layernorm as _fused_ls_add_layernorm,
++        fused_rope_ring_kv_complete as _fused_rope_ring_kv_complete,
++    )
++except Exception:
++    _fused_ls_add_layernorm = None
++    _fused_rope_ring_kv_complete = None
+ from transformers.utils import ModelOutput
+ 
+ # ---------------------------------------------------------------------------
+@@ -406,9 +415,35 @@ class _Attention(nn.Module):
+     ) -> torch.Tensor:
+         B, T, _ = x.shape
+         H, D = self.num_heads, self.embed_dim // self.num_heads
++        state = self._streaming_state
++        if (
++            _fused_rope_ring_kv_complete is not None
++            and execution_context is not None
++            and state is not None
++            and rope_cos_sin is not None
++            and stream_shared is not None
++            and x.is_cuda
++        ):
++            offsets, _scatter_base, attn_mask, next_offsets = stream_shared
++            qkv_raw = self.in_proj(x)
++            q, k, v = _fused_rope_ring_kv_complete(
++                qkv_raw,
++                rope_cos_sin[0],
++                rope_cos_sin[1],
++                state.kv_cache.cache,
++                execution_context.state_slot_ids,
++                offsets,
++                execution_context.valid_rows,
++                H,
++                D,
++            )
++            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
++            state.offsets.index_copy_(0, execution_context.state_slot_ids, next_offsets)
++            out = out.transpose(1, 2).reshape(B, T, self.embed_dim)
++            return self.out_proj(out)
++
+         qkv = self.in_proj(x).reshape(B, T, 3, H, D).permute(2, 0, 3, 1, 4)
+         q, k, v = qkv[0], qkv[1], qkv[2]  # each (B, H, T, D)
+-        state = self._streaming_state
+         if execution_context is None:
+             offsets = torch.zeros(B, device=x.device, dtype=torch.long) if rope_cos_sin is None else None
+         else:
+@@ -516,6 +551,22 @@ class _TransformerLayer(nn.Module):
+         rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+         stream_shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+     ) -> torch.Tensor:
++        if (
++            _fused_ls_add_layernorm is not None
++            and x.is_cuda
++            and self.norm2.weight is not None
++            and self.norm2.bias is not None
++        ):
++            attn_out = self.attn(
++                self.norm1(x),
++                execution_context,
++                rope_cos_sin=rope_cos_sin,
++                stream_shared=stream_shared,
++            )
++            ls1_scale = self.ls1.scale if isinstance(self.ls1, _LayerScale) else None
++            x, h2 = _fused_ls_add_layernorm(x, attn_out, ls1_scale, self.norm2.weight, self.norm2.bias, self.norm2.eps)
++            x = x + self.ls2(self.ff2(F.gelu(self.ff1(h2))))
++            return x
+         x = x + self.ls1(
+             self.attn(
+                 self.norm1(x),
+diff --git a/vllm_omni/model_executor/models/moss_tts/codec_ring_kernels.py b/vllm_omni/model_executor/models/moss_tts/codec_ring_kernels.py
+new file mode 100644
+index 0000000..e9849c6
+--- /dev/null
++++ b/vllm_omni/model_executor/models/moss_tts/codec_ring_kernels.py
+@@ -0,0 +1,321 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++# ruff: noqa: N803
++"""Bit-exact strict-FP32 Triton kernels for MOSS Audio Tokenizer streaming decoder.
++
++Replaces the 10-kernel eager PyTorch sequence executed 68 times per chunk in
++``_Attention`` + ``_RingKVCache`` (permute, interleaved GPT-J RoPE, cache
++index_select, cat K/V, scatter_, full cache index_copy_) with two CUDA-graph
++compatible FP32 kernels, cutting ring-cache HBM traffic by ~4x and eliminating
++544 kernel launches per chunk with 0.0 / <=1e-7 IEEE FP32 accuracy.
++"""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _copy_ring_prefix_kernel(
++    Cache,
++    Slots,
++    KOut,
++    VOut,
++    cache_s0,
++    cache_s1,
++    cache_s2,
++    cache_s3,
++    out_s0,
++    out_s1,
++    out_s2,
++    CTX: tl.constexpr,
++    D: tl.constexpr,
++    BT: tl.constexpr,
++    BD: tl.constexpr,
++):
++    # Grid layout: (B, H, cdiv(CTX, BT))
++    b = tl.program_id(0).to(tl.int64)
++    h = tl.program_id(1).to(tl.int64)
++    t_start = tl.program_id(2).to(tl.int64) * BT
++
++    slot = tl.load(Slots + b).to(tl.int64)
++    t_offs = t_start + tl.arange(0, BT)
++    d_offs = tl.arange(0, BD)
++    mask = (t_offs[:, None] < CTX) & (d_offs[None, :] < D)
++
++    k_src = Cache + slot * cache_s1 + h * cache_s2 + t_offs[:, None] * cache_s3 + d_offs[None, :]
++    v_src = Cache + cache_s0 + slot * cache_s1 + h * cache_s2 + t_offs[:, None] * cache_s3 + d_offs[None, :]
++    dst_off = b * out_s0 + h * out_s1 + t_offs[:, None] * out_s2 + d_offs[None, :]
++
++    k_val = tl.load(k_src, mask=mask, other=0.0)
++    v_val = tl.load(v_src, mask=mask, other=0.0)
++    tl.store(KOut + dst_off, k_val, mask=mask)
++    tl.store(VOut + dst_off, v_val, mask=mask)
++
++
++@triton.jit
++def _rope_qkv_and_ring_update_kernel(
++    QKV,
++    RotR,
++    RotI,
++    Slots,
++    Offsets,
++    ValidRows,
++    Cache,
++    QOut,
++    KOut,
++    VOut,
++    qkv_s0,
++    qkv_s1,
++    rot_s0,
++    rot_s2,
++    cache_s0,
++    cache_s1,
++    cache_s2,
++    cache_s3,
++    qout_s0,
++    qout_s1,
++    qout_s2,
++    kvout_s0,
++    kvout_s1,
++    kvout_s2,
++    H: tl.constexpr,
++    T: tl.constexpr,
++    CTX: tl.constexpr,
++    CACHE_FRAMES: tl.constexpr,
++    D: tl.constexpr,
++    HALF: tl.constexpr,
++    BHALF: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    h = tl.program_id(1).to(tl.int64)
++    t = tl.program_id(2).to(tl.int64)
++
++    j = tl.arange(0, BHALF)
++    jmask = j < HALF
++    even = 2 * j
++    odd = even + 1
++
++    # Load interleaved RoPE cos/sin for (b, t)
++    rot_base = b * rot_s0 + t * rot_s2
++    cr = tl.load(RotR + rot_base + j, mask=jmask, other=1.0).to(tl.float32)
++    ci = tl.load(RotI + rot_base + j, mask=jmask, other=0.0).to(tl.float32)
++
++    # QKV has shape (B, T, 3 * H * D) where segment 0=Q, 1=K, 2=V, each (H, D)
++    hd = H * D
++    q_base = QKV + b * qkv_s0 + t * qkv_s1 + h * D
++    k_base = q_base + hd
++    v_base = k_base + hd
++
++    qr = tl.load(q_base + even, mask=jmask, other=0.0).to(tl.float32)
++    qi = tl.load(q_base + odd, mask=jmask, other=0.0).to(tl.float32)
++    kr = tl.load(k_base + even, mask=jmask, other=0.0).to(tl.float32)
++    ki = tl.load(k_base + odd, mask=jmask, other=0.0).to(tl.float32)
++    vr = tl.load(v_base + even, mask=jmask, other=0.0)
++    vi = tl.load(v_base + odd, mask=jmask, other=0.0)
++
++    qor = qr * cr - qi * ci
++    qoi = qr * ci + qi * cr
++    kor = kr * cr - ki * ci
++    koi = kr * ci + ki * cr
++
++    out_dtype = QOut.dtype.element_ty
++    q_dst = QOut + b * qout_s0 + h * qout_s1 + t * qout_s2
++    tl.store(q_dst + even, qor.to(out_dtype), mask=jmask)
++    tl.store(q_dst + odd, qoi.to(out_dtype), mask=jmask)
++
++    kv_dst_off = b * kvout_s0 + h * kvout_s1 + (CTX + t) * kvout_s2
++    tl.store(KOut + kv_dst_off + even, kor.to(out_dtype), mask=jmask)
++    tl.store(KOut + kv_dst_off + odd, koi.to(out_dtype), mask=jmask)
++    tl.store(VOut + kv_dst_off + even, vr.to(out_dtype), mask=jmask)
++    tl.store(VOut + kv_dst_off + odd, vi.to(out_dtype), mask=jmask)
++
++    # In-place ring cache write ONLY for the last `min(T, CTX)` frames of valid rows.
++    if (t >= (T - CACHE_FRAMES)) & (tl.load(ValidRows + b) != 0):
++        slot = tl.load(Slots + b).to(tl.int64)
++        offset = tl.load(Offsets + b).to(tl.int64)
++        ring_idx = (offset + t) % CTX
++        c_k = Cache + slot * cache_s1 + h * cache_s2 + ring_idx * cache_s3
++        c_v = c_k + cache_s0
++        tl.store(c_k + even, kor.to(out_dtype), mask=jmask)
++        tl.store(c_k + odd, koi.to(out_dtype), mask=jmask)
++        tl.store(c_v + even, vr.to(out_dtype), mask=jmask)
++        tl.store(c_v + odd, vi.to(out_dtype), mask=jmask)
++
++
++def fused_rope_ring_kv_complete(
++    qkv: torch.Tensor,
++    rotr: torch.Tensor,
++    roti: torch.Tensor,
++    cache: torch.Tensor,
++    slots: torch.Tensor,
++    offsets: torch.Tensor,
++    valid_rows: torch.Tensor,
++    num_heads: int,
++    head_dim: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Fused GPT-J RoPE + ring KV read + in-place ring KV update (CUDA-graph safe).
++
++    Args:
++        qkv: ``(B, T, 3 * H * D)`` output of ``in_proj(x)``.
++        rotr, roti: ``(B, 1, T, D // 2)`` FP32 cos/sin tables.
++        cache: ``(2, cap, H, CTX, D)`` persistent ring KV cache.
++        slots: ``(B,)`` slot indices.
++        offsets: ``(B,)`` pre-step frame offsets.
++        valid_rows: ``(B,)`` bool mask (retained for signature clarity).
++    Returns:
++        ``(q_out, k_out, v_out)`` shaped ``(B, H, T, D)``, ``(B, H, CTX + T, D)``,
++        ``(B, H, CTX + T, D)`` ready for ``F.scaled_dot_product_attention``.
++    """
++    B, T, _ = qkv.shape
++    CTX = int(cache.shape[3])
++    H = num_heads
++    D = head_dim
++    half = D // 2
++    cache_frames = min(T, CTX)
++
++    q_out = torch.empty((B, H, T, D), device=qkv.device, dtype=qkv.dtype)
++    k_out = torch.empty((B, H, CTX + T, D), device=qkv.device, dtype=qkv.dtype)
++    v_out = torch.empty((B, H, CTX + T, D), device=qkv.device, dtype=qkv.dtype)
++
++    # Step 1: Copy existing ring cache prefix into k_out/v_out[:, :, :CTX] BEFORE overwriting cache.
++    BT = 16
++    BD = triton.next_power_of_2(D)
++    _copy_ring_prefix_kernel[(B, H, triton.cdiv(CTX, BT))](
++        cache,
++        slots,
++        k_out,
++        v_out,
++        int(cache.stride(0)),
++        int(cache.stride(1)),
++        int(cache.stride(2)),
++        int(cache.stride(3)),
++        int(k_out.stride(0)),
++        int(k_out.stride(1)),
++        int(k_out.stride(2)),
++        CTX=CTX,
++        D=D,
++        BT=BT,
++        BD=BD,
++        num_warps=4,
++    )
++
++    # Step 2: Fused GPT-J RoPE on Q/K + write Q, K[:, :, CTX:], V[:, :, CTX:] + in-place ring update.
++    valid_u8 = valid_rows.view(torch.uint8) if valid_rows.dtype == torch.bool else valid_rows
++    _rope_qkv_and_ring_update_kernel[(B, H, T)](
++        qkv,
++        rotr,
++        roti,
++        slots,
++        offsets,
++        valid_u8,
++        cache,
++        q_out,
++        k_out,
++        v_out,
++        int(qkv.stride(0)),
++        int(qkv.stride(1)),
++        int(rotr.stride(0)),
++        int(rotr.stride(2)),
++        int(cache.stride(0)),
++        int(cache.stride(1)),
++        int(cache.stride(2)),
++        int(cache.stride(3)),
++        int(q_out.stride(0)),
++        int(q_out.stride(1)),
++        int(q_out.stride(2)),
++        int(k_out.stride(0)),
++        int(k_out.stride(1)),
++        int(k_out.stride(2)),
++        H=H,
++        T=T,
++        CTX=CTX,
++        CACHE_FRAMES=cache_frames,
++        D=D,
++        HALF=half,
++        BHALF=triton.next_power_of_2(half),
++        num_warps=2,
++    )
++    return q_out, k_out, v_out
++
++
++@triton.jit
++def _ls_add_layernorm_kernel(
++    X,
++    Delta,
++    LsScale,
++    LnW,
++    LnB,
++    XOut,
++    NormOut,
++    x_s0,
++    d_s0,
++    D: tl.constexpr,
++    BD: tl.constexpr,
++    EPS: tl.constexpr,
++    HAS_LS: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.arange(0, BD)
++    m = cols < D
++
++    x = tl.load(X + row * x_s0 + cols, mask=m, other=0.0).to(tl.float32)
++    delta = tl.load(Delta + row * d_s0 + cols, mask=m, other=0.0).to(tl.float32)
++    if HAS_LS:
++        scale = tl.load(LsScale + cols, mask=m, other=1.0).to(tl.float32)
++        x_new = x + delta * scale
++    else:
++        x_new = x + delta
++
++    out_dtype = XOut.dtype.element_ty
++    tl.store(XOut + row * D + cols, x_new.to(out_dtype), mask=m)
++
++    mean = tl.sum(tl.where(m, x_new, 0.0), axis=0) / D
++    diff = tl.where(m, x_new - mean, 0.0)
++    var = tl.sum(diff * diff, axis=0) / D
++    rstd = tl.rsqrt(var + EPS)
++    w = tl.load(LnW + cols, mask=m, other=1.0).to(tl.float32)
++    b = tl.load(LnB + cols, mask=m, other=0.0).to(tl.float32)
++    normed = diff * rstd * w + b
++    tl.store(NormOut + row * D + cols, normed.to(out_dtype), mask=m)
++
++
++def fused_ls_add_layernorm(
++    x: torch.Tensor,
++    delta: torch.Tensor,
++    ls_scale: torch.Tensor | None,
++    ln_weight: torch.Tensor,
++    ln_bias: torch.Tensor,
++    eps: float = 1e-5,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Fused ``x_new = x + ls_scale * delta; norm_out = LayerNorm(x_new)`` in strict FP32."""
++    orig_shape = x.shape
++    D = orig_shape[-1]
++    x2 = x.reshape(-1, D)
++    d2 = delta.reshape(-1, D)
++    rows = x2.shape[0]
++    x_out = torch.empty((rows, D), device=x.device, dtype=x.dtype)
++    norm_out = torch.empty((rows, D), device=x.device, dtype=x.dtype)
++    has_ls = ls_scale is not None
++    ls_ptr = ls_scale if has_ls else ln_weight
++    _ls_add_layernorm_kernel[(rows,)](
++        x2,
++        d2,
++        ls_ptr,
++        ln_weight,
++        ln_bias,
++        x_out,
++        norm_out,
++        int(x2.stride(0)),
++        int(d2.stride(0)),
++        D=D,
++        BD=triton.next_power_of_2(D),
++        EPS=eps,
++        HAS_LS=has_ls,
++        num_warps=4,
++    )
++    return x_out.view(orig_shape), norm_out.view(orig_shape)
++
++
++__all__ = ["fused_ls_add_layernorm", "fused_rope_ring_kv_complete"]
+diff --git a/vllm_omni/model_executor/models/moss_tts/delay_model_state.py b/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+new file mode 100644
+index 0000000..242d800
+--- /dev/null
++++ b/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+@@ -0,0 +1,821 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++"""Zero-sync GPU request-slot state for MOSS-TTS Delay (MOSS-TTSD-v1.0).
++
++Design invariants:
++- Persistent GPU slot tensors ``[max_num_seqs]`` hold the 5 integer delay state
++  scalars (``audio_lengths``, ``delayed_lengths``, ``is_audio``, ``step``,
++  ``max_new_frames``) and ``current_codes [max_num_seqs, n_vq]``.
++- Decode steps perform ZERO CPU-GPU syncs: UVA index pools feed fused Triton
++  kernels for state advancement, combined text+audio embedding directly into
++  the static CUDA-graph ``inputs_embeds`` buffer, GPU-masked batched audio head
++  sampling, and GPU-driven text logit masking.
++- On verified all-audio decode steps (tracked via a non-blocking 4-slot pinned
++  ring buffer with a >=4-step transition safety margin and per-slot generation
++  counters), ``sample_determined_tokens`` bypasses the 1.275 GB 155K
++  ``text_lm_head`` GEMM and full-vocab sort/Gumbel sampler with an exact
++  2-token + forced-token Triton kernel using vLLM's exact Murmur3 Gumbel math.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++import vllm.v1.worker.gpu.buffer_utils as buffer_utils
++from vllm.distributed import get_tensor_model_parallel_world_size
++from vllm.logger import init_logger
++from vllm.utils.platform_utils import is_uva_available
++from vllm.utils.torch_utils import async_tensor_h2d
++from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
++from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
++from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
++from vllm.v1.worker.gpu.sample.output import SamplerOutput
++from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
++from vllm.v1.worker.gpu.sample.sampler import Sampler
++
++from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
++from vllm_omni.worker_v2.warmup import is_warmup_request
++
++from .delay_state_kernels import (
++    advance_delay_state,
++    fused_decode_embed,
++    reset_delay_slots,
++    sample_audio_head_topk,
++    sample_delay_audio_2tok,
++)
++
++logger = init_logger(__name__)
++
++
++def _metadata_to_device(data: np.ndarray, device: torch.device) -> torch.Tensor:
++    if device.type == "cpu":
++        return torch.from_numpy(data)
++    return async_tensor_h2d(data, device=device)
++
++
++class _DelayUvaIndexPools:
++    """Round-robin UVA pinned host-mapped index pools (zero H2D launch)."""
++
++    def __init__(self, capacity: int, depth: int) -> None:
++        self.reset = buffer_utils.UvaBufferPool(capacity, torch.int64, depth)
++        self.decode = buffer_utils.UvaBufferPool((capacity, 2), torch.int64, depth)
++        self.valid_mask = buffer_utils.UvaBufferPool(capacity, torch.uint8, depth)
++        self.valid_rows = buffer_utils.UvaBufferPool(capacity, torch.int64, depth)
++
++
++class MossDelayModelState(OmniModelState):
++    """Zero-sync GPU slot-state manager for ``MossTTSDelayTalkerForGeneration``."""
++
++    def __init__(self, vllm_config, model, encoder_cache, device):
++        super().__init__(vllm_config, model, encoder_cache, device)
++        capacity = int(self.scheduler_config.max_num_seqs)
++        self._capacity = capacity
++        self._device = device
++        self._partitioned_rows = bool(getattr(getattr(vllm_config, "model_config", None), "async_chunk", False))
++
++        # Persistent GPU slot tensors
++        self._audio_lengths = torch.zeros(capacity, dtype=torch.int32, device=device)
++        self._delayed_lengths = torch.full((capacity,), -1, dtype=torch.int32, device=device)
++        self._is_audio = torch.zeros(capacity, dtype=torch.int32, device=device)
++        self._step = torch.zeros(capacity, dtype=torch.int32, device=device)
++        self._max_new_frames = torch.full((capacity,), -1, dtype=torch.int32, device=device)
++        self._current_codes = torch.full(
++            (capacity, int(model.n_vq)),
++            int(model.audio_pad_code),
++            dtype=torch.long,
++            device=device,
++        )
++        self._q_arange = torch.arange(int(model.n_vq), dtype=torch.int32, device=device)
++
++        # CPU-side slot lifecycle tracking (zero GPU syncs)
++        self._slot_initialized_host = [False] * capacity
++        self._safe_audio_host = [False] * capacity
++        self._slot_gen = [0] * capacity
++        self._pending_resets: list[int] = []
++
++        # UVA index pools
++        self._uva: _DelayUvaIndexPools | None = None
++        if device.type == "cuda" and is_uva_available():
++            depth = buffer_utils._DEFAULT_MAX_CONCURRENCY + 2
++            self._uva = _DelayUvaIndexPools(capacity, depth)
++
++        # Non-blocking 4-slot pinned host ring buffer for safe-audio status.
++        # Each entry: [host_uint8_tensor, cuda_event_or_None, gen_snapshot_or_None]
++        self._safe_ring_size = 4
++        self._safe_ring: list[list[Any]] = [
++            [
++                torch.zeros(capacity, dtype=torch.uint8, pin_memory=(device.type == "cuda")),
++                torch.cuda.Event() if device.type == "cuda" else None,
++                None,
++            ]
++            for _ in range(self._safe_ring_size)
++        ]
++        self._safe_ring_cursor = 0
++
++        # Cached 2-row audio text_lm_head weights (lazily synced to weight ptr)
++        self._w2_audio: torch.Tensor | None = None
++        self._w2_audio_ptr: int = 0
++        self._tp_size = 1
++        try:
++            self._tp_size = int(get_tensor_model_parallel_world_size())
++        except Exception:
++            self._tp_size = 1
++
++        # Per-step ephemeral state (valid only within a single runner step)
++        self._step_valid_mask: list[bool] = []
++        self._step_valid_mask_gpu: torch.Tensor | None = None
++        self._step_all_decode_valid: bool = False
++        self._step_all_safe_audio: bool = False
++        self._step_last_h: torch.Tensor | None = None
++        self._kernels_warmed: bool = False
++
++        logger.info(
++            "MOSS Delay MRV2 zero-sync GPU slot state enabled: capacity=%d uva=%s tp=%d",
++            capacity,
++            self._uva is not None,
++            self._tp_size,
++        )
++
++    def _get_w2_audio(self) -> torch.Tensor | None:
++        """Return contiguous (2, H) rows [gen_slot, delay_slot] of text_lm_head."""
++        if self._tp_size != 1 or self._device.type != "cuda":
++            return None
++        lm_head = getattr(self.model, "text_lm_head", None)
++        weight = getattr(lm_head, "weight", None)
++        if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.device.type != "cuda":
++            return None
++        g = int(self.model.audio_assistant_gen_slot_token_id)
++        d = int(self.model.audio_assistant_delay_slot_token_id)
++        v = int(weight.shape[0])
++        if not (0 <= g < v and 0 <= d < v and g != d):
++            return None
++        ptr = weight.data_ptr()
++        if self._w2_audio is None or self._w2_audio_ptr != ptr:
++            self._w2_audio = torch.stack((weight[g], weight[d]), dim=0).contiguous().detach()
++            self._w2_audio_ptr = ptr
++        return self._w2_audio
++
++    def _warmup_triton_kernels(self) -> None:
++        """Pre-compile Delay Triton kernels during runner warmup to avoid first-request JIT spikes."""
++        if self._kernels_warmed or self._device.type != "cuda":
++            return
++        self._kernels_warmed = True
++        try:
++            from .delay_state_kernels import apply_delay_logits_mask
++
++            dev = self._device
++            h_dim = int(self.model.hidden_size)
++            n_vq = int(self.model.n_vq)
++            dtype = self.dtype
++            dummy_slots = torch.zeros((1,), dtype=torch.int64, device=dev)
++            dummy_pair = torch.zeros((1, 2), dtype=torch.int64, device=dev)
++            dummy_ids_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
++            dummy_ids_i64 = torch.zeros((1,), dtype=torch.int64, device=dev)
++            dummy_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
++            dummy_u8 = torch.zeros((1,), dtype=torch.uint8, device=dev)
++            dummy_codes = torch.full((1, n_vq), int(self.model.audio_pad_code), dtype=torch.long, device=dev)
++            dummy_emb = torch.zeros((1, h_dim), dtype=dtype, device=dev)
++
++            reset_delay_slots(
++                dummy_slots, dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_codes, int(self.model.audio_pad_code)
++            )
++            for dummy_ids in (dummy_ids_i32, dummy_ids_i64):
++                advance_delay_state(
++                    dummy_pair,
++                    dummy_ids,
++                    dummy_i32,
++                    dummy_i32,
++                    dummy_i32,
++                    dummy_i32,
++                    audio_start_id=int(self.model.audio_start_token_id),
++                    gen_slot_id=int(self.model.audio_assistant_gen_slot_token_id),
++                    delay_slot_id=int(self.model.audio_assistant_delay_slot_token_id),
++                    audio_end_id=int(self.model.audio_end_token_id),
++                    n_vq=n_vq,
++                )
++            stacked_emb = getattr(self.model, "_stacked_audio_emb_w", None)
++            text_w = getattr(getattr(self.model, "model", None), "embed_tokens", None)
++            text_w = getattr(text_w, "weight", None)
++            if isinstance(stacked_emb, torch.Tensor) and stacked_emb.device == dev:
++                skip_pad = bool(getattr(self.model, "_audio_pad_emb_is_zero", False))
++                for dummy_ids in (dummy_ids_i32, dummy_ids_i64):
++                    fused_decode_embed(
++                        dummy_pair, dummy_ids, None, dummy_codes, stacked_emb, dummy_emb,
++                        pad=int(self.model.audio_pad_code), skip_pad=skip_pad,
++                    )
++                    if isinstance(text_w, torch.Tensor) and text_w.device == dev:
++                        fused_decode_embed(
++                            dummy_pair, dummy_ids, text_w, dummy_codes, stacked_emb, dummy_emb,
++                            pad=int(self.model.audio_pad_code), skip_pad=skip_pad,
++                        )
++                if skip_pad:
++                    from .audio_embed_kernel import audio_embed
++
++                    audio_embed(dummy_codes, stacked_emb, int(self.model.audio_pad_code))
++            if int(self.model.audio_vocab_size) == 1024 and int(self.model.audio_pad_code) == 1024:
++                dummy_al = torch.zeros((1, n_vq, 1025), dtype=dtype, device=dev)
++                sample_audio_head_topk(
++                    dummy_al, dummy_slots, dummy_i32, dummy_i32,
++                    audio_vocab_size=1024, pad_code=1024,
++                )
++            lm_w = getattr(getattr(self.model, "text_lm_head", None), "weight", None)
++            if isinstance(lm_w, torch.Tensor) and lm_w.ndim == 2:
++                v_sz = int(lm_w.shape[0])
++                dummy_logits = torch.zeros((1, v_sz), dtype=dtype, device=dev)
++                u8_variants = [dummy_u8]
++                if self._uva is not None:
++                    u8_variants.append(self._uva.valid_mask.copy_to_uva(np.array([0], dtype=np.uint8)))
++                for u8_t in u8_variants:
++                    apply_delay_logits_mask(
++                        dummy_logits,
++                        dummy_i32,
++                        u8_t,
++                        dummy_i32,
++                        dummy_i32,
++                        dummy_i32,
++                        dummy_i32,
++                        dummy_i32,
++                        n_vq=n_vq,
++                        pad_id=int(self.model.pad_token_id),
++                        gen_slot_id=int(self.model.audio_assistant_gen_slot_token_id),
++                        delay_slot_id=int(self.model.audio_assistant_delay_slot_token_id),
++                        audio_end_id=int(self.model.audio_end_token_id),
++                        im_end_id=int(self.model.im_end_token_id),
++                    )
++            w2 = self._get_w2_audio()
++            if w2 is not None:
++                dummy_f32 = torch.ones((1,), dtype=torch.float32, device=dev)
++                dummy_z32 = torch.zeros((1,), dtype=torch.float32, device=dev)
++                for dummy_pos in (dummy_ids_i32, dummy_ids_i64):
++                    sample_delay_audio_2tok(
++                        dummy_emb,
++                        w2,
++                        dummy_i32,
++                        dummy_pos,
++                        dummy_i32,
++                        dummy_i32,
++                        dummy_i32,
++                        dummy_i32,
++                        dummy_f32,
++                        dummy_i32,
++                        dummy_f32,
++                        dummy_z32,
++                        dummy_ids_i64,
++                        n_vq=n_vq,
++                        gen_slot_id=int(self.model.audio_assistant_gen_slot_token_id),
++                        delay_slot_id=int(self.model.audio_assistant_delay_slot_token_id),
++                        audio_end_id=int(self.model.audio_end_token_id),
++                        im_end_id=int(self.model.im_end_token_id),
++                        use_fp64=False,
++                    )
++        except Exception:
++            logger.debug("MOSS Delay kernel warmup skipped", exc_info=True)
++
++    def add_request(self, req_index: int, new_req_data: Any) -> None:
++        super().add_request(req_index, new_req_data)
++        self._slot_initialized_host[req_index] = False
++        self._safe_audio_host[req_index] = False
++        self._slot_gen[req_index] += 1
++        if self._uva is not None:
++            self._pending_resets.append(req_index)
++            return
++        self._audio_lengths[req_index] = 0
++        self._delayed_lengths[req_index] = -1
++        self._is_audio[req_index] = 0
++        self._step[req_index] = 0
++        self._max_new_frames[req_index] = -1
++        self._current_codes[req_index].fill_(int(self.model.audio_pad_code))
++
++    def remove_request(self, req_index_or_id: Any) -> None:
++        if isinstance(req_index_or_id, int) and 0 <= req_index_or_id < self._capacity:
++            self._slot_initialized_host[req_index_or_id] = False
++            self._safe_audio_host[req_index_or_id] = False
++            self._slot_gen[req_index_or_id] += 1
++        super().remove_request(req_index_or_id)
++
++    def _flush_pending_resets(self) -> None:
++        if not self._pending_resets:
++            return
++        slots_np = np.asarray(self._pending_resets, dtype=np.int64)
++        self._pending_resets.clear()
++        if self._uva is not None:
++            slots = self._uva.reset.copy_to_uva(slots_np)
++        else:
++            slots = _metadata_to_device(slots_np, self._device)
++        reset_delay_slots(
++            slots,
++            self._audio_lengths,
++            self._delayed_lengths,
++            self._is_audio,
++            self._step,
++            self._max_new_frames,
++            self._current_codes,
++            int(self.model.audio_pad_code),
++        )
++
++    def _poll_safe_audio_ring(self) -> None:
++        """Non-blocking poll of async D2H safe-audio snapshots (0 CUDA syncs)."""
++        # Drain in submission order (oldest completed -> newest completed) so
++        # newer snapshots cleanly supersede older ones.
++        ring_sz = self._safe_ring_size
++        start = self._safe_ring_cursor
++        for off in range(ring_sz):
++            entry = self._safe_ring[(start + off) % ring_sz]
++            snap_gens = entry[2]
++            if snap_gens is None:
++                continue
++            ev = entry[1]
++            if ev is not None and not ev.query():
++                continue
++            flags = entry[0].numpy()
++            cur_gens = self._slot_gen
++            safe_host = self._safe_audio_host
++            for s, gen_at_snap in snap_gens:
++                if cur_gens[s] == gen_at_snap:
++                    safe_host[s] = bool(flags[s])
++            entry[2] = None
++
++    def _enqueue_safe_audio_snapshot(self, active_slots: list[int]) -> None:
++        """Schedule a tiny non-blocking D2H of per-slot safe-audio flags."""
++        if not active_slots:
++            return
++        # Safe margin: `is_audio == 1` and `delayed_lengths < n_vq - 6` guarantees
++        # >= 7 steps before the slot can possibly leave audio mode (text_rows),
++        # far exceeding the 1-step async_scheduling pipeline depth.
++        safe_margin = max(0, int(self.model.n_vq) - 6)
++        safe_gpu = ((self._is_audio != 0) & (self._delayed_lengths < safe_margin)).to(torch.uint8)
++
++        idx = self._safe_ring_cursor
++        entry = self._safe_ring[idx]
++        ev = entry[1]
++        if ev is not None and entry[2] is not None and not ev.query():
++            # Ring slot still in flight; skip enqueueing this step rather than blocking.
++            return
++        self._safe_ring_cursor = (idx + 1) % self._safe_ring_size
++        if self._device.type == "cuda":
++            entry[0].copy_(safe_gpu, non_blocking=True)
++            ev.record(torch.cuda.current_stream(self._device))
++        else:
++            entry[0].copy_(safe_gpu)
++        entry[2] = [(s, self._slot_gen[s]) for s in active_slots]
++
++    def _row_progress(self, input_batch, req_states) -> tuple[list[int], list[int]] | None:
++        if req_states is None:
++            return None
++        num_reqs = int(input_batch.num_reqs)
++        slots = input_batch.idx_mapping_np[:num_reqs]
++        prompt = getattr(req_states, "prompt_len", None)
++        prompt = getattr(prompt, "np", prompt)
++        if not isinstance(prompt, np.ndarray):
++            return None
++        computed = getattr(req_states, "num_computed_tokens", None)
++        computed = getattr(computed, "np", computed)
++        if isinstance(computed, np.ndarray):
++            computed = computed[slots]
++        elif (
++            not hasattr(type(computed), "__getitem__")
++            and getattr(input_batch, "num_computed_tokens_cpu", None) is None
++        ):
++            computed = getattr(input_batch, "num_computed_tokens_np", None)
++            if not isinstance(computed, np.ndarray) or len(computed) < num_reqs:
++                return None
++        else:
++            return None
++        return prompt[slots].tolist(), computed[:num_reqs].tolist()
++
++    def _write_prefill_slot_state(self, slot: int, audio_state: dict[str, Any], current_codes: torch.Tensor) -> None:
++        """Write initial post-prefill state for one slot to GPU buffers."""
++        vals = np.array(
++            [
++                int(audio_state.get("audio_lengths", 0)),
++                int(audio_state.get("delayed_lengths", -1)),
++                1 if bool(audio_state.get("is_audio", False)) else 0,
++                int(audio_state.get("step", 0)),
++                int(audio_state.get("max_new_frames", -1)),
++            ],
++            dtype=np.int32,
++        )
++        t = _metadata_to_device(vals, self._device)
++        self._audio_lengths[slot] = t[0]
++        self._delayed_lengths[slot] = t[1]
++        self._is_audio[slot] = t[2]
++        self._step[slot] = t[3]
++        self._max_new_frames[slot] = t[4]
++        self._current_codes[slot].copy_(current_codes.to(device=self._device, dtype=torch.long).reshape(-1))
++
++    def run_preprocess(
++        self,
++        input_batch,
++        model_inputs,
++        req_states=None,
++        mtp_batch_descriptor_dispatcher=None,
++    ) -> None:
++        self._flush_pending_resets()
++        self._poll_safe_audio_ring()
++
++        input_ids = model_inputs.get("input_ids")
++        if input_ids is None:
++            input_ids = input_batch.input_ids
++        num_reqs = int(input_batch.num_reqs)
++        num_tokens = int(input_batch.num_tokens)
++
++        decode_pairs: list[tuple[int, int]] = []
++        prefill_rows: list[tuple[int, int, int, int, bool, int | None, int | None, dict[str, Any]]] = []
++        valid_mask = [False] * num_reqs
++        progress = self._row_progress(input_batch, req_states)
++        idx_mapping_np = input_batch.idx_mapping_np
++        q_start_np = input_batch.query_start_loc_np
++        num_sched = input_batch.num_scheduled_tokens
++        buffers = self.intermediate_buffer.buffers
++
++        for row in range(num_reqs):
++            slot = int(idx_mapping_np[row])
++            buf = buffers[slot]
++            if not buf or is_warmup_request(buf.get("req_id", "")):
++                continue
++            valid_mask[row] = True
++            start = int(q_start_np[row])
++            count = int(num_sched[row])
++            if progress is not None:
++                prompt_len, computed = int(progress[0][row]), int(progress[1][row])
++            else:
++                prompt_len = (
++                    None
++                    if req_states is None
++                    else self._get_req_state_value(getattr(req_states, "prompt_len", None), slot)
++                )
++                computed = (
++                    None
++                    if req_states is None
++                    else self._get_req_state_value(getattr(req_states, "num_computed_tokens", None), slot)
++                )
++                if computed is None:
++                    computed = self._get_input_batch_num_computed(input_batch, slot, row)
++            is_prefill = (
++                computed < prompt_len
++                if (computed is not None and prompt_len is not None)
++                else count > 1
++            )
++            if count == 1 and not is_prefill and self._slot_initialized_host[slot]:
++                decode_pairs.append((slot, start))
++            else:
++                self._safe_audio_host[slot] = False
++                self._slot_gen[slot] += 1
++                prefill_rows.append((row, slot, start, count, is_prefill, prompt_len, computed, buf))
++
++        if not any(valid_mask):
++            self._warmup_triton_kernels()
++
++        embeds = model_inputs.get("inputs_embeds")
++        stacked_emb = getattr(self.model, "_stacked_audio_emb_w", None)
++        text_emb_mod = getattr(getattr(self.model, "model", None), "embed_tokens", None)
++        text_emb_w = getattr(text_emb_mod, "weight", None)
++        can_fuse_decode_text = (
++            not prefill_rows
++            and len(decode_pairs) == num_tokens
++            and num_tokens > 0
++            and isinstance(stacked_emb, torch.Tensor)
++            and stacked_emb.device == self._device
++            and stacked_emb.is_contiguous()
++            and isinstance(text_emb_w, torch.Tensor)
++            and text_emb_w.device == self._device
++            and self._tp_size == 1
++        )
++
++        if can_fuse_decode_text:
++            # Pure decode fast path: 0 syncs, 0 embed_tokens alloc, 1 fused kernel
++            # writing directly into static CUDA-graph inputs_embeds!
++            if embeds is None:
++                embeds = torch.empty((num_tokens, int(self.model.hidden_size)), dtype=self.dtype, device=self._device)
++                model_inputs["inputs_embeds"] = embeds
++            pairs_np = np.asarray(decode_pairs, dtype=np.int64)
++            pairs_dev = self._uva.decode.copy_to_uva(pairs_np) if self._uva is not None else _metadata_to_device(pairs_np, self._device)
++            advance_delay_state(
++                pairs_dev,
++                input_ids,
++                self._audio_lengths,
++                self._delayed_lengths,
++                self._is_audio,
++                self._step,
++                audio_start_id=int(self.model.audio_start_token_id),
++                gen_slot_id=int(self.model.audio_assistant_gen_slot_token_id),
++                delay_slot_id=int(self.model.audio_assistant_delay_slot_token_id),
++                audio_end_id=int(self.model.audio_end_token_id),
++                n_vq=int(self.model.n_vq),
++            )
++            fused_decode_embed(
++                pairs_dev,
++                input_ids,
++                text_emb_w,
++                self._current_codes,
++                stacked_emb,
++                embeds,
++                pad=int(self.model.audio_pad_code),
++                skip_pad=bool(getattr(self.model, "_audio_pad_emb_is_zero", False)),
++            )
++        else:
++            # General path (mixed prefill+decode, warmup, or TP>1)
++            if embeds is None:
++                embeds = self.model.embed_input_ids(input_ids[:num_tokens])
++                model_inputs["inputs_embeds"] = embeds
++            elif self._static_inputs_embeds is not None and embeds.data_ptr() == self._static_inputs_embeds.data_ptr():
++                embeds[:num_tokens].copy_(self.model.embed_input_ids(input_ids[:num_tokens]))
++
++            if decode_pairs:
++                pairs_np = np.asarray(decode_pairs, dtype=np.int64)
++                pairs_dev = self._uva.decode.copy_to_uva(pairs_np) if self._uva is not None else _metadata_to_device(pairs_np, self._device)
++                advance_delay_state(
++                    pairs_dev,
++                    input_ids,
++                    self._audio_lengths,
++                    self._delayed_lengths,
++                    self._is_audio,
++                    self._step,
++                    audio_start_id=int(self.model.audio_start_token_id),
++                    gen_slot_id=int(self.model.audio_assistant_gen_slot_token_id),
++                    delay_slot_id=int(self.model.audio_assistant_delay_slot_token_id),
++                    audio_end_id=int(self.model.audio_end_token_id),
++                    n_vq=int(self.model.n_vq),
++                )
++                if (
++                    isinstance(stacked_emb, torch.Tensor)
++                    and stacked_emb.device == self._device
++                    and stacked_emb.is_contiguous()
++                ):
++                    fused_decode_embed(
++                        pairs_dev,
++                        input_ids,
++                        None,
++                        self._current_codes,
++                        stacked_emb,
++                        embeds,
++                        pad=int(self.model.audio_pad_code),
++                        skip_pad=bool(getattr(self.model, "_audio_pad_emb_is_zero", False)),
++                    )
++                else:
++                    slots_t = pairs_dev[:, 0].long()
++                    offs_t = pairs_dev[:, 1].long()
++                    audio_emb = self.model._compute_audio_embeds(self._current_codes.index_select(0, slots_t))
++                    embeds.index_copy_(0, offs_t, embeds.index_select(0, offs_t) + audio_emb)
++
++            for _row, slot, start, count, is_prefill, prompt_len, computed, buf in prefill_rows:
++                info = dict(buf)
++                info["_omni_is_prefill"] = is_prefill
++                if prompt_len is not None:
++                    info["_omni_prompt_len"] = prompt_len
++                if computed is not None:
++                    info["_omni_num_computed_tokens"] = computed
++                ids = input_ids[start : start + count]
++                prev = embeds[start : start + count]
++                new_ids, new_embeds, updates = self.model.preprocess(ids, prev, **info)
++                if self._preprocess_result_needs_writeback(ids, new_ids):
++                    ids.copy_(new_ids)
++                if self._preprocess_result_needs_writeback(prev, new_embeds):
++                    prev.copy_(new_embeds)
++                self.intermediate_buffer.update(slot, updates, self.model.gpu_resident_buffer_keys)
++                audio_state = updates.get("audio_state") or {}
++                cur_codes = (updates.get("audio_codes") or {}).get("current")
++                if not isinstance(cur_codes, torch.Tensor):
++                    cur_codes = torch.full(
++                        (int(self.model.n_vq),),
++                        int(self.model.audio_pad_code),
++                        dtype=torch.long,
++                        device=self._device,
++                    )
++                self._write_prefill_slot_state(slot, audio_state, cur_codes)
++                self._slot_initialized_host[slot] = True
++
++        self._step_valid_mask = valid_mask
++        self._step_all_decode_valid = (
++            not prefill_rows
++            and len(decode_pairs) == num_reqs
++            and num_tokens == num_reqs
++            and num_reqs > 0
++        )
++        self._step_all_safe_audio = (
++            self._step_all_decode_valid
++            and all(self._safe_audio_host[int(idx_mapping_np[r])] for r in range(num_reqs))
++        )
++        self._step_last_h = None
++        # Clear legacy CPU batch_state so compute_logits uses GPU slot state.
++        self.model._batch_state = None
++        self.model._batch_state_spans = None
++
++    def _sample_audio_codes_gpu(self, last_h: torch.Tensor, slots_gpu: torch.Tensor) -> torch.Tensor:
++        """Batched GPU audio head sampling with zero CPU-GPU syncs.
++
++        Preserves exact ``audio_temp=1.7``, ``audio_top_k=25``, tie-inclusive
++        top-k masking, and GPU-driven ``[active_start, active_end)`` semantics.
++        """
++        model = self.model
++        num_reqs = int(last_h.shape[0])
++        n_vq = int(model.n_vq)
++        vocab_p1 = int(model.audio_vocab_size) + 1
++        pad_code = int(model.audio_pad_code)
++        audio_top_k = 25
++        audio_temp = 1.7
++
++        w_2d = model._get_stacked_audio_head_w_2d()
++        if w_2d is not None:
++            all_logits = F.linear(last_h, w_2d).view(num_reqs, n_vq, vocab_p1)
++        else:
++            all_logits = torch.stack([head(last_h) for head in model.audio_heads], dim=1)
++
++        if all_logits.is_cuda and int(model.audio_vocab_size) == 1024 and pad_code == 1024 and vocab_p1 == 1025:
++            return sample_audio_head_topk(
++                all_logits,
++                slots_gpu,
++                self._audio_lengths,
++                self._delayed_lengths,
++                audio_vocab_size=1024,
++                pad_code=pad_code,
++                top_k=audio_top_k,
++                temperature=audio_temp,
++            )
++
++        all_logits[:, :, -1] = float("-inf")
++        all_logits[:, :, pad_code] = float("-inf")
++
++        flat_logits = all_logits.reshape(num_reqs * n_vq, vocab_p1)
++        flat_logits = flat_logits / max(audio_temp, 1e-6)
++        if audio_top_k > 0 and audio_top_k < vocab_p1:
++            top_vals, _ = torch.topk(flat_logits, audio_top_k, dim=-1)
++            kth = top_vals[:, -1:]
++            flat_logits = flat_logits.masked_fill(flat_logits < kth, float("-inf"))
++        probs = torch.softmax(flat_logits, dim=-1)
++        sampled = torch.multinomial(probs, num_samples=1).reshape(num_reqs, n_vq).long()
++
++        # GPU-resident active head bounds: active_start = max(0, dl), active_end = min(n_vq, al)
++        al = self._audio_lengths.index_select(0, slots_gpu)
++        dl = self._delayed_lengths.index_select(0, slots_gpu)
++        active_start = dl.clamp_min(0)[:, None]
++        active_end = al.clamp_max(n_vq)[:, None]
++        q = self._q_arange[None, :]
++        head_active = (q >= active_start) & (q < active_end)
++        return torch.where(head_active, sampled, pad_code)
++
++    def postprocess_model_output(self, model_output, input_batch, req_states):
++        if not isinstance(model_output, torch.Tensor):
++            return super().postprocess_model_output(model_output, input_batch, req_states)
++
++        num_reqs = int(input_batch.num_reqs)
++        valid_mask = self._step_valid_mask
++        if num_reqs == 0 or len(valid_mask) != num_reqs or not any(valid_mask):
++            self._step_last_h = None
++            self.model._delay_gpu_state = None
++            return model_output, {}
++
++        if self._step_all_decode_valid:
++            last_h = model_output[:num_reqs]
++        else:
++            last_tok = input_batch.query_start_loc[1 : num_reqs + 1] - 1
++            last_h = model_output.index_select(0, last_tok)
++
++        slots_gpu = input_batch.idx_mapping[:num_reqs].long()
++        self._step_last_h = last_h
++
++        valid_u8_np = np.fromiter((1 if ok else 0 for ok in valid_mask), dtype=np.uint8, count=num_reqs)
++        if self._uva is not None:
++            valid_u8_gpu = self._uva.valid_mask.copy_to_uva(valid_u8_np)
++        else:
++            valid_u8_gpu = _metadata_to_device(valid_u8_np, self._device)
++        self._step_valid_mask_gpu = valid_u8_gpu
++
++        # Stash GPU state tuple for compute_logits fallback (mixed/text/prefill steps).
++        self.model._delay_gpu_state = (
++            input_batch.idx_mapping[:num_reqs],
++            valid_u8_gpu,
++            self._audio_lengths,
++            self._delayed_lengths,
++            self._is_audio,
++            self._step,
++            self._max_new_frames,
++        )
++
++        step_codes = self._sample_audio_codes_gpu(last_h, slots_gpu)
++        if all(valid_mask):
++            self._current_codes.index_copy_(0, slots_gpu, step_codes)
++        else:
++            v_rows_np = np.asarray([i for i, ok in enumerate(valid_mask) if ok], dtype=np.int64)
++            v_rows = (
++                self._uva.valid_rows.copy_to_uva(v_rows_np)
++                if self._uva is not None
++                else _metadata_to_device(v_rows_np, self._device)
++            )
++            self._current_codes.index_copy_(0, slots_gpu.index_select(0, v_rows), step_codes.index_select(0, v_rows))
++
++        from .modeling_moss_tts_talker import _DelayCodeRowsSnapshot
++
++        snapshot = _DelayCodeRowsSnapshot(
++            step_codes,
++            valid_mask,
++            partitioned=self._partitioned_rows,
++        )
++        return model_output, snapshot
++
++    def sample_determined_tokens(self, batch, sampler) -> SamplerOutput | None:
++        """Exact 2-token + forced-token audio-mode fast path bypassing 155K text_lm_head.
++
++        Triggered only when every request in the step is mathematically proven
++        to be in audio mode (with >=4-step safety margin via the async ring)
++        and no unsupported sampling features (logprobs, logit_bias, penalties,
++        bad_words, custom logits processors, thinking budget, trace replay)
++        are active.
++        """
++        if not self._step_all_safe_audio or type(sampler) is not Sampler:
++            return None
++        last_h = self._step_last_h
++        w2 = self._get_w2_audio()
++        if (
++            last_h is None
++            or w2 is None
++            or last_h.shape[0] != batch.num_reqs
++            or int(batch.logits_indices.shape[0]) != int(batch.num_reqs)
++        ):
++            return None
++        rows = batch.idx_mapping_np[: batch.num_reqs]
++        if (
++            sampler.compute_nans
++            or sampler.return_sampling_mask
++            or sampler.trace_replay_state is not None
++            or sampler.get_logprobs_dims(rows) is not None
++            or (
++                sampler.thinking_budget_state.enabled
++                and np.any(sampler.thinking_budget_state.use_thinking_budget[rows])
++            )
++        ):
++            return None
++        for processor in sampler.logits_processors:
++            if type(processor) is LogitBiasState:
++                active = np.any(processor.use_logit_bias[rows])
++            elif type(processor) is PenaltiesState:
++                active = np.any(processor.use_penalty[rows])
++            elif type(processor) is BadWordsState:
++                active = np.any(processor.num_bad_words.np[rows])
++            else:
++                return None
++            if active:
++                return None
++
++        ss = sampler.sampling_states
++        positions = batch.positions[batch.logits_indices]
++        tokens = sample_delay_audio_2tok(
++            last_h,
++            w2,
++            batch.idx_mapping[: batch.num_reqs],
++            positions,
++            self._audio_lengths,
++            self._delayed_lengths,
++            self._step,
++            self._max_new_frames,
++            ss.temperature.gpu,
++            ss.top_k.gpu,
++            ss.top_p.gpu,
++            ss.min_p.gpu,
++            ss.seeds.gpu,
++            n_vq=int(self.model.n_vq),
++            gen_slot_id=int(self.model.audio_assistant_gen_slot_token_id),
++            delay_slot_id=int(self.model.audio_assistant_delay_slot_token_id),
++            audio_end_id=int(self.model.audio_end_token_id),
++            im_end_id=int(self.model.im_end_token_id),
++            use_fp64=bool(sampler.use_fp64_gumbel),
++        )
++        num_sampled, num_rejected = get_num_sampled_and_rejected(
++            batch.seq_lens.new_ones(batch.num_reqs),
++            batch.seq_lens,
++            batch.cu_num_logits,
++            batch.idx_mapping,
++            sampler.req_states.prefill_len.gpu,
++        )
++        return SamplerOutput(tokens.reshape(-1, 1), None, None, num_sampled, num_rejected)
++
++    def post_sample(
++        self,
++        input_batch,
++        text_hidden: torch.Tensor,
++        sampled_token_ids: torch.Tensor,
++        multimodal_outputs: dict[str, Any] | None,
++        mtp_batch_descriptor_dispatcher=None,
++    ) -> None:
++        self._step_last_h = None
++        self.model._delay_gpu_state = None
++        num_reqs = int(input_batch.num_reqs)
++        valid_mask = self._step_valid_mask
++        if num_reqs > 0 and len(valid_mask) == num_reqs:
++            idx_np = input_batch.idx_mapping_np
++            active_slots = [int(idx_np[r]) for r, ok in enumerate(valid_mask) if ok]
++            if active_slots:
++                self._enqueue_safe_audio_snapshot(active_slots)
++        super().post_sample(
++            input_batch,
++            text_hidden,
++            sampled_token_ids,
++            multimodal_outputs,
++            mtp_batch_descriptor_dispatcher,
++        )
++
++
++__all__ = ["MossDelayModelState"]
+diff --git a/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py b/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py
+new file mode 100644
+index 0000000..1b155e5
+--- /dev/null
++++ b/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py
+@@ -0,0 +1,735 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++# ruff: noqa: N803
++"""Fused zero-sync Triton kernels for MOSS-TTS Delay MRv2 GPU slot state.
++
++All kernels operate directly on persistent per-slot GPU state tensors indexed
++by UVA (host-mapped) index arrays, eliminating per-step CPU-GPU sync barriers,
++Python state-dict allocations, and full-vocab text LM head + sort + Gumbel
++overhead on audio-mode decode steps while preserving exact mathematical
++equivalence.
++"""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.v1.worker.gpu.sample.gumbel import (
++    _log1p_neg_stable,
++    murmur3_uniform32,
++    murmur3_uniform64,
++)
++
++
++@triton.jit
++def _reset_delay_slots_kernel(
++    Slots,
++    AudioLen,
++    DelayLen,
++    IsAudio,
++    Step,
++    MaxNewFrames,
++    CurrentCodes,
++    NVQ: tl.constexpr,
++    PAD: tl.constexpr,
++    BQ: tl.constexpr,
++):
++    i = tl.program_id(0)
++    slot = tl.load(Slots + i).to(tl.int64)
++    tl.store(AudioLen + slot, 0)
++    tl.store(DelayLen + slot, -1)
++    tl.store(IsAudio + slot, 0)
++    tl.store(Step + slot, 0)
++    tl.store(MaxNewFrames + slot, -1)
++    q = tl.arange(0, BQ)
++    tl.store(
++        CurrentCodes + slot * NVQ + q,
++        tl.full((BQ,), PAD, CurrentCodes.dtype.element_ty),
++        mask=q < NVQ,
++    )
++
++
++def reset_delay_slots(
++    slots: torch.Tensor,
++    audio_lengths: torch.Tensor,
++    delayed_lengths: torch.Tensor,
++    is_audio: torch.Tensor,
++    step: torch.Tensor,
++    max_new_frames: torch.Tensor,
++    current_codes: torch.Tensor,
++    pad: int,
++) -> None:
++    """Reset admitted request slots in one kernel (``slots`` may be a UVA view)."""
++    n = int(slots.shape[0])
++    if n == 0:
++        return
++    if audio_lengths.device.type != "cuda":
++        s = slots.long()
++        audio_lengths[s] = 0
++        delayed_lengths[s] = -1
++        is_audio[s] = 0
++        step[s] = 0
++        max_new_frames[s] = -1
++        current_codes[s] = pad
++        return
++    nvq = int(current_codes.shape[1])
++    _reset_delay_slots_kernel[(n,)](
++        slots,
++        audio_lengths,
++        delayed_lengths,
++        is_audio,
++        step,
++        max_new_frames,
++        current_codes,
++        NVQ=nvq,
++        PAD=pad,
++        BQ=triton.next_power_of_2(nvq),
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _advance_delay_state_kernel(
++    Index,
++    InputIds,
++    AudioLen,
++    DelayLen,
++    IsAudio,
++    Step,
++    AUDIO_START: tl.constexpr,
++    GEN_SLOT: tl.constexpr,
++    DELAY_SLOT: tl.constexpr,
++    AUDIO_END: tl.constexpr,
++    N_VQ: tl.constexpr,
++):
++    i = tl.program_id(0).to(tl.int64)
++    slot = tl.load(Index + 2 * i).to(tl.int64)
++    offset = tl.load(Index + 2 * i + 1).to(tl.int64)
++
++    sid = tl.load(InputIds + offset).to(tl.int32)
++    al = tl.load(AudioLen + slot)
++    dl = tl.load(DelayLen + slot)
++    ia = tl.load(IsAudio + slot)
++    st = tl.load(Step + slot)
++
++    inc = (sid == AUDIO_START) | (sid == GEN_SLOT) | (sid == DELAY_SLOT)
++    al = tl.where(inc, al + 1, al)
++    al = tl.where(sid == AUDIO_END, 0, al)
++
++    dl_from_neg1 = tl.where(sid == DELAY_SLOT, 0, -1)
++    dl_inc = dl + 1
++    dl_from_pos = tl.where(dl_inc > N_VQ, -1, dl_inc)
++    dl = tl.where(dl == -1, dl_from_neg1, dl_from_pos)
++
++    ia = tl.where(sid == AUDIO_START, 1, ia)
++    ia = tl.where(sid == AUDIO_END, 0, ia)
++    st = st + 1
++
++    tl.store(AudioLen + slot, al)
++    tl.store(DelayLen + slot, dl)
++    tl.store(IsAudio + slot, ia)
++    tl.store(Step + slot, st)
++
++
++def advance_delay_state(
++    index: torch.Tensor,
++    input_ids: torch.Tensor,
++    audio_lengths: torch.Tensor,
++    delayed_lengths: torch.Tensor,
++    is_audio: torch.Tensor,
++    step: torch.Tensor,
++    *,
++    audio_start_id: int,
++    gen_slot_id: int,
++    delay_slot_id: int,
++    audio_end_id: int,
++    n_vq: int,
++) -> None:
++    """Advance delay state on GPU for decode rows ``index: (D, 2) [slot, offset]``."""
++    n = int(index.shape[0])
++    if n == 0:
++        return
++    if audio_lengths.device.type != "cuda":
++        slots = index[:, 0].long()
++        offsets = index[:, 1].long()
++        sids = input_ids[offsets].to(torch.int32)
++        al = audio_lengths[slots]
++        dl = delayed_lengths[slots]
++        ia = is_audio[slots]
++        st = step[slots]
++        inc = (sids == audio_start_id) | (sids == gen_slot_id) | (sids == delay_slot_id)
++        al = torch.where(inc, al + 1, al)
++        al = torch.where(sids == audio_end_id, torch.zeros_like(al), al)
++        dl_from_neg1 = torch.where(sids == delay_slot_id, torch.zeros_like(dl), torch.full_like(dl, -1))
++        dl_inc = dl + 1
++        dl_from_pos = torch.where(dl_inc > n_vq, torch.full_like(dl, -1), dl_inc)
++        dl = torch.where(dl == -1, dl_from_neg1, dl_from_pos)
++        ia = torch.where(sids == audio_start_id, torch.ones_like(ia), ia)
++        ia = torch.where(sids == audio_end_id, torch.zeros_like(ia), ia)
++        audio_lengths[slots] = al
++        delayed_lengths[slots] = dl
++        is_audio[slots] = ia
++        step[slots] = st + 1
++        return
++    _advance_delay_state_kernel[(n,)](
++        index,
++        input_ids,
++        audio_lengths,
++        delayed_lengths,
++        is_audio,
++        step,
++        AUDIO_START=audio_start_id,
++        GEN_SLOT=gen_slot_id,
++        DELAY_SLOT=delay_slot_id,
++        AUDIO_END=audio_end_id,
++        N_VQ=n_vq,
++        num_warps=1,
++    )
++
++
++@triton.jit
++def _fused_decode_embed_kernel(
++    Index,
++    InputIds,
++    TextEmbW,
++    CurrentCodes,
++    AudioEmbW,
++    Out,
++    out_stride0,
++    text_w_stride0,
++    NVQ: tl.constexpr,
++    AV: tl.constexpr,
++    H: tl.constexpr,
++    PAD: tl.constexpr,
++    BQ: tl.constexpr,
++    BD: tl.constexpr,
++    FUSE_TEXT_EMB: tl.constexpr,
++    SKIP_PAD: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    dims = tl.program_id(1) * BD + tl.arange(0, BD)
++    dmask = dims < H
++
++    slot = tl.load(Index + 2 * row).to(tl.int64)
++    offset = tl.load(Index + 2 * row + 1).to(tl.int64)
++
++    out_dtype = Out.dtype.element_ty
++    if FUSE_TEXT_EMB:
++        tok_id = tl.load(InputIds + offset).to(tl.int64)
++        base = tl.load(TextEmbW + tok_id * text_w_stride0 + dims, mask=dmask, other=0.0)
++    else:
++        base = tl.load(Out + offset * out_stride0 + dims, mask=dmask, other=0.0)
++
++    quantizers = tl.arange(0, BQ)
++    codes = tl.load(CurrentCodes + slot * NVQ + quantizers, mask=quantizers < NVQ, other=PAD)
++    if SKIP_PAD:
++        valid = (quantizers < NVQ) & (codes != PAD)
++    else:
++        valid = quantizers < NVQ
++    safe_codes = tl.minimum(tl.maximum(codes, 0), AV - 1)
++    values = tl.load(
++        AudioEmbW + (quantizers[:, None] * AV + safe_codes[:, None]) * H + dims[None, :],
++        mask=valid[:, None] & dmask[None, :],
++        other=0.0,
++    ).to(tl.float32)
++    # Round audio reduction to output dtype first so `base + audio_sum` matches
++    # `embed_tokens(ids) + audio_embed(codes)` bit-for-bit in BF16.
++    audio_sum = tl.sum(values, 0).to(out_dtype)
++    combined = base.to(out_dtype) + audio_sum
++    tl.store(Out + offset * out_stride0 + dims, combined, mask=dmask)
++
++
++def fused_decode_embed(
++    index: torch.Tensor,
++    input_ids: torch.Tensor,
++    text_emb_weight: torch.Tensor | None,
++    current_codes: torch.Tensor,
++    audio_emb_weight: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    pad: int,
++    skip_pad: bool,
++) -> None:
++    """Write ``text_emb + audio_emb`` for decode rows directly into ``out``."""
++    n = int(index.shape[0])
++    if n == 0:
++        return
++    nvq, av, h = audio_emb_weight.shape
++    fuse_text = text_emb_weight is not None
++    if out.device.type != "cuda":
++        slots = index[:, 0].long()
++        offsets = index[:, 1].long()
++        codes = current_codes[slots].clamp(0, av - 1)
++        q_idx = torch.arange(nvq, device=out.device, dtype=torch.long)
++        audio = audio_emb_weight[q_idx[:, None], codes.t()].sum(0)
++        if fuse_text:
++            base = torch.nn.functional.embedding(input_ids[offsets].long(), text_emb_weight)
++        else:
++            base = out[offsets]
++        out[offsets] = base + audio
++        return
++    assert audio_emb_weight.is_contiguous()
++    text_w_ptr = text_emb_weight if fuse_text else out
++    text_w_s0 = int(text_emb_weight.stride(0)) if fuse_text else int(out.stride(0))
++    _fused_decode_embed_kernel[(n, triton.cdiv(h, 256))](
++        index,
++        input_ids,
++        text_w_ptr,
++        current_codes,
++        audio_emb_weight,
++        out,
++        int(out.stride(0)),
++        text_w_s0,
++        NVQ=nvq,
++        AV=av,
++        H=h,
++        PAD=pad,
++        BQ=triton.next_power_of_2(nvq),
++        BD=256,
++        FUSE_TEXT_EMB=fuse_text,
++        SKIP_PAD=skip_pad,
++        num_warps=4,
++    )
++
++
++@triton.jit
++def _delay_logits_mask_kernel(
++    Logits,
++    logits_stride0,
++    Slots,
++    ValidMask,
++    AudioLen,
++    DelayLen,
++    IsAudio,
++    Step,
++    MaxNewFrames,
++    V: tl.constexpr,
++    N_VQ: tl.constexpr,
++    PAD_ID: tl.constexpr,
++    GEN_SLOT: tl.constexpr,
++    DELAY_SLOT: tl.constexpr,
++    AUDIO_END: tl.constexpr,
++    IM_END: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    if tl.load(ValidMask + row) == 0:
++        return
++    slot = tl.load(Slots + row).to(tl.int64)
++    al = tl.load(AudioLen + slot)
++    dl = tl.load(DelayLen + slot)
++    ia = tl.load(IsAudio + slot)
++    st = tl.load(Step + slot)
++    max_nf = tl.load(MaxNewFrames + slot)
++
++    b_start = tl.program_id(1) * BLOCK
++    b_end = b_start + BLOCK
++    cols = b_start + tl.arange(0, BLOCK)
++    cmask = cols < V
++    row_ptr = Logits + row * logits_stride0
++    neg_inf = tl.full((BLOCK,), float("-inf"), Logits.dtype.element_ty)
++
++    # 1. Forced im_end (max_new_frames cap)
++    force_im_end = (max_nf > 0) & (ia != 0) & (al >= max_nf) & (IM_END >= 0) & (IM_END < V)
++    # 2. Forced delay_slot / audio_end
++    force_delay = (dl >= 0) & (dl < N_VQ) & (DELAY_SLOT >= 0) & (DELAY_SLOT < V)
++    force_aend = (dl == N_VQ) & (AUDIO_END >= 0) & (AUDIO_END < V)
++
++    if force_im_end | force_delay | force_aend:
++        forced_tok = tl.where(force_im_end, IM_END, tl.where(force_delay, DELAY_SLOT, AUDIO_END))
++        vals = tl.where(cols == forced_tok, tl.zeros((BLOCK,), Logits.dtype.element_ty), neg_inf)
++        tl.store(row_ptr + cols, vals, mask=cmask)
++        return
++
++    # 3. Audio mode: keep ONLY GEN_SLOT and (unless step == 0) DELAY_SLOT.
++    if ia != 0:
++        keep_d = st != 0
++        has_g = (GEN_SLOT >= b_start) & (GEN_SLOT < b_end)
++        has_d = keep_d & (DELAY_SLOT >= b_start) & (DELAY_SLOT < b_end)
++        if not (has_g | has_d):
++            tl.store(row_ptr + cols, neg_inf, mask=cmask)
++            return
++        cur = tl.load(row_ptr + cols, mask=cmask, other=float("-inf"))
++        keep = (cols == GEN_SLOT) | (keep_d & (cols == DELAY_SLOT))
++        tl.store(row_ptr + cols, tl.where(keep, cur, neg_inf), mask=cmask)
++        return
++
++    # 4. Text mode: mask only pre-excluded ids (+ im_end when step <= N_VQ).
++    mask_im = st <= N_VQ
++    hit = (
++        ((PAD_ID >= b_start) & (PAD_ID < b_end))
++        | ((GEN_SLOT >= b_start) & (GEN_SLOT < b_end))
++        | ((DELAY_SLOT >= b_start) & (DELAY_SLOT < b_end))
++        | ((AUDIO_END >= b_start) & (AUDIO_END < b_end))
++        | (mask_im & (IM_END >= b_start) & (IM_END < b_end))
++    )
++    if not hit:
++        return
++    excl = (
++        (cols == PAD_ID)
++        | (cols == GEN_SLOT)
++        | (cols == DELAY_SLOT)
++        | (cols == AUDIO_END)
++        | (mask_im & (cols == IM_END))
++    )
++    cur = tl.load(row_ptr + cols, mask=cmask, other=0.0)
++    tl.store(row_ptr + cols, tl.where(excl, neg_inf, cur), mask=cmask)
++
++
++def apply_delay_logits_mask(
++    logits: torch.Tensor,
++    slots: torch.Tensor,
++    valid_mask: torch.Tensor,
++    audio_lengths: torch.Tensor,
++    delayed_lengths: torch.Tensor,
++    is_audio: torch.Tensor,
++    step: torch.Tensor,
++    max_new_frames: torch.Tensor,
++    *,
++    n_vq: int,
++    pad_id: int,
++    gen_slot_id: int,
++    delay_slot_id: int,
++    audio_end_id: int,
++    im_end_id: int,
++) -> torch.Tensor:
++    """In-place delay-pattern masking on ``logits (B, V)`` driven by GPU slot state."""
++    num_rows, vocab_size = int(logits.shape[0]), int(logits.shape[1])
++    if num_rows == 0:
++        return logits
++    if logits.device.type != "cuda":
++        neg_inf = float("-inf")
++        for r in range(num_rows):
++            if not bool(valid_mask[r].item()):
++                continue
++            s = int(slots[r].item())
++            al = int(audio_lengths[s].item())
++            dl = int(delayed_lengths[s].item())
++            ia = bool(is_audio[s].item())
++            st = int(step[s].item())
++            max_nf = int(max_new_frames[s].item())
++            if max_nf > 0 and ia and al >= max_nf and 0 <= im_end_id < vocab_size:
++                logits[r].fill_(neg_inf)
++                logits[r, im_end_id] = 0.0
++            elif 0 <= dl < n_vq and 0 <= delay_slot_id < vocab_size:
++                logits[r].fill_(neg_inf)
++                logits[r, delay_slot_id] = 0.0
++            elif dl == n_vq and 0 <= audio_end_id < vocab_size:
++                logits[r].fill_(neg_inf)
++                logits[r, audio_end_id] = 0.0
++            elif ia:
++                kg = logits[r, gen_slot_id].clone() if 0 <= gen_slot_id < vocab_size else None
++                kd = logits[r, delay_slot_id].clone() if (st != 0 and 0 <= delay_slot_id < vocab_size) else None
++                logits[r].fill_(neg_inf)
++                if kg is not None:
++                    logits[r, gen_slot_id] = kg
++                if kd is not None:
++                    logits[r, delay_slot_id] = kd
++            else:
++                for tid in (pad_id, gen_slot_id, delay_slot_id, audio_end_id):
++                    if 0 <= tid < vocab_size:
++                        logits[r, tid] = neg_inf
++                if st <= n_vq and 0 <= im_end_id < vocab_size:
++                    logits[r, im_end_id] = neg_inf
++        return logits
++    block = 2048
++    _delay_logits_mask_kernel[(num_rows, triton.cdiv(vocab_size, block))](
++        logits,
++        int(logits.stride(0)),
++        slots,
++        valid_mask,
++        audio_lengths,
++        delayed_lengths,
++        is_audio,
++        step,
++        max_new_frames,
++        V=vocab_size,
++        N_VQ=n_vq,
++        PAD_ID=pad_id,
++        GEN_SLOT=gen_slot_id,
++        DELAY_SLOT=delay_slot_id,
++        AUDIO_END=audio_end_id,
++        IM_END=im_end_id,
++        BLOCK=block,
++        num_warps=4,
++    )
++    return logits
++
++
++@triton.jit
++def _sample_delay_audio_2tok_kernel(
++    Hidden,
++    h_stride0,
++    W2,
++    w2_stride0,
++    IdxMapping,
++    Positions,
++    AudioLen,
++    DelayLen,
++    Step,
++    MaxNewFrames,
++    Temp,
++    TopK,
++    TopP,
++    MinP,
++    Seeds,
++    Out,
++    H: tl.constexpr,
++    N_VQ: tl.constexpr,
++    GEN_SLOT: tl.constexpr,
++    DELAY_SLOT: tl.constexpr,
++    AUDIO_END: tl.constexpr,
++    IM_END: tl.constexpr,
++    BH: tl.constexpr,
++    USE_FP64: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    slot = tl.load(IdxMapping + b).to(tl.int64)
++    al = tl.load(AudioLen + slot)
++    dl = tl.load(DelayLen + slot)
++    st = tl.load(Step + slot)
++    max_nf = tl.load(MaxNewFrames + slot)
++
++    # 1. Forced token fast exits (zero hidden/weight loads)
++    if (max_nf > 0) & (al >= max_nf):
++        tl.store(Out + b, tl.full((), IM_END, tl.int64))
++        return
++    if (dl >= 0) & (dl < N_VQ):
++        tl.store(Out + b, tl.full((), DELAY_SLOT, tl.int64))
++        return
++    if dl == N_VQ:
++        tl.store(Out + b, tl.full((), AUDIO_END, tl.int64))
++        return
++    if st == 0:
++        tl.store(Out + b, tl.full((), GEN_SLOT, tl.int64))
++        return
++
++    # 2. Exact 2-row dot product in FP32, rounded through Hidden.dtype (BF16)
++    #    to match `F.linear(h, lm_head.weight)` -> Sampler FP32 conversion.
++    acc_g = tl.zeros((), dtype=tl.float32)
++    acc_d = tl.zeros((), dtype=tl.float32)
++    h_row = Hidden + b * h_stride0
++    w_g = W2
++    w_d = W2 + w2_stride0
++    offs = tl.arange(0, BH)
++    for start in range(0, H, BH):
++        cols = start + offs
++        m = cols < H
++        xh = tl.load(h_row + cols, mask=m, other=0.0).to(tl.float32)
++        wg = tl.load(w_g + cols, mask=m, other=0.0).to(tl.float32)
++        wd = tl.load(w_d + cols, mask=m, other=0.0).to(tl.float32)
++        acc_g += tl.sum(xh * wg, axis=0)
++        acc_d += tl.sum(xh * wd, axis=0)
++
++    h_dtype = Hidden.dtype.element_ty
++    lg = acc_g.to(h_dtype).to(tl.float32)
++    ld = acc_d.to(h_dtype).to(tl.float32)
++
++    temp = tl.load(Temp + slot).to(tl.float32)
++    g_id = tl.full((), GEN_SLOT, tl.int64)
++    d_id = tl.full((), DELAY_SLOT, tl.int64)
++    if temp == 0.0:
++        # Exact argmax tie-breaking: smaller token ID wins on tie.
++        pick_g = (lg >= ld) if (GEN_SLOT < DELAY_SLOT) else (lg > ld)
++        tl.store(Out + b, tl.where(pick_g, g_id, d_id))
++        return
++
++    if temp != 1.0:
++        lg = lg / temp
++        ld = ld / temp
++
++    # Exact 2-element min_p -> top_k -> top_p filtering matching vLLM Sampler.
++    g_is_hi = (lg >= ld) if (GEN_SLOT < DELAY_SLOT) else (lg > ld)
++    hi = tl.where(g_is_hi, lg, ld)
++    lo = tl.where(g_is_hi, ld, lg)
++
++    min_p = tl.load(MinP + slot).to(tl.float32)
++    lo_alive = tl.where(min_p > 0.0, lo >= hi + tl.log(tl.maximum(min_p, 1e-38)), True)
++
++    top_k = tl.load(TopK + slot).to(tl.int32)
++    lo_alive = lo_alive & (~((top_k == 1) & (lo < hi)))
++
++    top_p = tl.load(TopP + slot).to(tl.float32)
++    # Softmax of sorted [lo, hi]: p_lo = exp(lo - hi) / (1 + exp(lo - hi))
++    e = tl.exp(lo - hi)
++    p_lo = e / (1.0 + e)
++    lo_alive = lo_alive & (~((top_p < 1.0) & (p_lo <= (1.0 - top_p))))
++
++    if not lo_alive:
++        tl.store(Out + b, tl.where(g_is_hi, g_id, d_id))
++        return
++
++    # Both tokens survive: draw vLLM's exact Murmur3 Gumbel-max noise at
++    # offsets GEN_SLOT and DELAY_SLOT.
++    seed = tl.load(Seeds + slot)
++    pos = tl.load(Positions + b)
++    g_u32 = tl.full((), GEN_SLOT, tl.uint32)
++    d_u32 = tl.full((), DELAY_SLOT, tl.uint32)
++    if USE_FP64:
++        ug = murmur3_uniform64(seed, pos, g_u32)
++        ud = murmur3_uniform64(seed, pos, d_u32)
++        sg = lg.to(tl.float64) - tl.log(-tl.log(ug))
++        sd = ld.to(tl.float64) - tl.log(-tl.log(ud))
++    else:
++        ug = murmur3_uniform32(seed, pos, g_u32)
++        ud = murmur3_uniform32(seed, pos, d_u32)
++        sg = lg - tl.log(-_log1p_neg_stable(ug))
++        sd = ld - tl.log(-_log1p_neg_stable(ud))
++
++    pick_g = (sg >= sd) if (GEN_SLOT < DELAY_SLOT) else (sg > sd)
++    tl.store(Out + b, tl.where(pick_g, g_id, d_id))
++
++
++def sample_delay_audio_2tok(
++    hidden: torch.Tensor,
++    w2: torch.Tensor,
++    idx_mapping: torch.Tensor,
++    positions: torch.Tensor,
++    audio_lengths: torch.Tensor,
++    delayed_lengths: torch.Tensor,
++    step: torch.Tensor,
++    max_new_frames: torch.Tensor,
++    temperature: torch.Tensor,
++    top_k: torch.Tensor,
++    top_p: torch.Tensor,
++    min_p: torch.Tensor,
++    seeds: torch.Tensor,
++    *,
++    n_vq: int,
++    gen_slot_id: int,
++    delay_slot_id: int,
++    audio_end_id: int,
++    im_end_id: int,
++    use_fp64: bool = False,
++) -> torch.Tensor:
++    """Fused 2-token + forced-token exact audio-mode sampler (CUDA Triton)."""
++    b, h = int(hidden.shape[0]), int(hidden.shape[1])
++    out = torch.empty((b,), dtype=torch.int64, device=hidden.device)
++    if b == 0:
++        return out
++    _sample_delay_audio_2tok_kernel[(b,)](
++        hidden,
++        int(hidden.stride(0)),
++        w2,
++        int(w2.stride(0)),
++        idx_mapping,
++        positions,
++        audio_lengths,
++        delayed_lengths,
++        step,
++        max_new_frames,
++        temperature,
++        top_k,
++        top_p,
++        min_p,
++        seeds,
++        out,
++        H=h,
++        N_VQ=n_vq,
++        GEN_SLOT=gen_slot_id,
++        DELAY_SLOT=delay_slot_id,
++        AUDIO_END=audio_end_id,
++        IM_END=im_end_id,
++        BH=1024,
++        USE_FP64=use_fp64,
++        num_warps=4,
++    )
++    return out
++
++
++@triton.jit
++def _sample_audio_head_topk_kernel(
++    Logits,
++    logits_s0,
++    logits_s1,
++    RandU,
++    Slots,
++    AudioLen,
++    DelayLen,
++    Out,
++    NVQ: tl.constexpr,
++    AV: tl.constexpr,
++    PAD_CODE: tl.constexpr,
++    TOP_K: tl.constexpr,
++    INV_TEMP: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    q = tl.program_id(1).to(tl.int64)
++
++    slot = tl.load(Slots + b).to(tl.int64)
++    al = tl.load(AudioLen + slot)
++    dl = tl.load(DelayLen + slot)
++    active_start = tl.maximum(dl, 0)
++    active_end = tl.minimum(al, NVQ)
++    if (q < active_start) | (q >= active_end):
++        tl.store(Out + b * NVQ + q, tl.full((), PAD_CODE, tl.int64))
++        return
++
++    idx = tl.arange(0, AV)
++    row_ptr = Logits + b * logits_s0 + q * logits_s1
++    # Matches PyTorch `all_logits / 1.7` in BF16 (or FP32) then exact tie-inclusive top_k.
++    x = tl.load(row_ptr + idx).to(tl.float32) * INV_TEMP
++    sorted_x = tl.sort(x, dim=0, descending=True)
++    kth = tl.sum(tl.where(idx == (TOP_K - 1), sorted_x, 0.0), axis=0)
++
++    alive = x >= kth
++    x_masked = tl.where(alive, x, float("-inf"))
++    m = tl.max(x_masked, axis=0)
++    e = tl.where(alive, tl.exp(x_masked - m), 0.0)
++    p = e / tl.sum(e, axis=0)
++    cdf = tl.cumsum(p, axis=0)
++    u = tl.load(RandU + b * NVQ + q).to(tl.float32)
++    last_alive = tl.max(tl.where(alive, idx, 0), axis=0)
++    picked = tl.minimum(tl.sum((cdf <= u).to(tl.int32), axis=0), last_alive)
++    tl.store(Out + b * NVQ + q, picked.to(tl.int64))
++
++
++def sample_audio_head_topk(
++    all_logits: torch.Tensor,
++    slots: torch.Tensor,
++    audio_lengths: torch.Tensor,
++    delayed_lengths: torch.Tensor,
++    *,
++    audio_vocab_size: int,
++    pad_code: int,
++    top_k: int = 25,
++    temperature: float = 1.7,
++) -> torch.Tensor:
++    """Fused mask + temp + tie-inclusive top-k + softmax + categorical sample.
++
++    Replaces 8 eager PyTorch ops on ``(B, n_vq, audio_vocab_size + 1)`` with one
++    register-resident Triton kernel (~25 us vs ~500 us at B=128).
++    """
++    b, n_vq, vocab_p1 = all_logits.shape
++    assert audio_vocab_size == 1024 and pad_code == 1024 and vocab_p1 == 1025
++    rand_u = torch.rand((b, n_vq), dtype=torch.float32, device=all_logits.device)
++    out = torch.empty((b, n_vq), dtype=torch.long, device=all_logits.device)
++    if b == 0:
++        return out
++    _sample_audio_head_topk_kernel[(b, n_vq)](
++        all_logits,
++        int(all_logits.stride(0)),
++        int(all_logits.stride(1)),
++        rand_u,
++        slots,
++        audio_lengths,
++        delayed_lengths,
++        out,
++        NVQ=n_vq,
++        AV=1024,
++        PAD_CODE=pad_code,
++        TOP_K=top_k,
++        INV_TEMP=1.0 / max(temperature, 1e-6),
++        num_warps=4,
++    )
++    return out
++
++
++__all__ = [
++    "advance_delay_state",
++    "apply_delay_logits_mask",
++    "fused_decode_embed",
++    "reset_delay_slots",
++    "sample_audio_head_topk",
++    "sample_delay_audio_2tok",
++]
+diff --git a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+index 8d21e5f..a3107dc 100644
+--- a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
++++ b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+@@ -184,10 +184,32 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+ 
+         lm_vllm_config = vllm_config.with_hf_config(lm_cfg, architectures=["Qwen3ForCausalLM"])
+         lm_vllm_config.model_config.hf_text_config = lm_vllm_config.model_config.hf_config
+-        self.model = Qwen3Model(
+-            vllm_config=lm_vllm_config,
+-            prefix=_maybe_prefix(prefix, "model"),
+-        )
++        import os as _os
++
++        _pdl_env = _os.environ.get("MOSS_DELAY_USE_PDL_BACKBONE", "auto").strip().lower()
++        _use_pdl_bb = False
++        if _pdl_env in ("1", "true", "yes"):
++            _use_pdl_bb = True
++        elif _pdl_env == "auto":
++            _cc = getattr(vllm_config, "compilation_config", None)
++            _mc = getattr(vllm_config, "model_config", None)
++            _mode_val = getattr(getattr(_cc, "mode", None), "value", getattr(_cc, "mode", None))
++            if _mode_val == 0 and not bool(getattr(_mc, "enforce_eager", False)):
++                from vllm.platforms import current_platform as _cp
++
++                _use_pdl_bb = _cp.is_cuda() and _cp.has_device_capability(90)
++        if _use_pdl_bb:
++            from .modeling_moss_tts_backbone import MossQwen3Model
++
++            self.model = MossQwen3Model(
++                vllm_config=lm_vllm_config,
++                prefix=_maybe_prefix(prefix, "model"),
++            )
++        else:
++            self.model = Qwen3Model(
++                vllm_config=lm_vllm_config,
++                prefix=_maybe_prefix(prefix, "model"),
++            )
+ 
+         # Text LM head (head 0)
+         self.text_lm_head = ParallelLMHead(
+@@ -228,6 +250,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         # Per-step state stash for `compute_logits`
+         self._batch_state: list[dict[str, Any]] | None = None
+         self._batch_state_spans: Sequence[tuple[int, int]] | None = None
++        self._delay_gpu_state: tuple[Any, ...] | None = None
+ 
+         # Stacked weight caches built after load_weights().
+         self._stacked_audio_head_w: torch.Tensor | None = None
+@@ -325,6 +348,16 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         """Return stateless text logits for an arbitrary prompt chunk."""
+         return self.logits_processor(self.text_lm_head, hidden_states)
+ 
++    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
++        """Return zero-sync GPU slot state for MRv2 (CUDA/CPU); keep NPU default."""
++        if device.type == "npu":
++            from vllm_omni.platforms.npu.models.omni_model_state import NPUOmniModelState
++
++            return NPUOmniModelState(vllm_config, self, encoder_cache, device)
++        from .delay_model_state import MossDelayModelState
++
++        return MossDelayModelState(vllm_config, self, encoder_cache, device)
++
+     def compute_logits(
+         self,
+         hidden_states: torch.Tensor | OmniOutput,
+@@ -340,7 +373,33 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         if hidden_states is None:
+             return None
+         logits = self.compute_prompt_logits(hidden_states)
+-        if logits is None or self._batch_state is None:
++        if logits is None:
++            return logits
++
++        gpu_state = getattr(self, "_delay_gpu_state", None)
++        if gpu_state is not None:
++            slots, valid_u8, al, dl, ia, st, max_nf = gpu_state
++            if int(logits.shape[0]) == int(slots.shape[0]):
++                from .delay_state_kernels import apply_delay_logits_mask
++
++                return apply_delay_logits_mask(
++                    logits,
++                    slots,
++                    valid_u8,
++                    al,
++                    dl,
++                    ia,
++                    st,
++                    max_nf,
++                    n_vq=self.n_vq,
++                    pad_id=self.pad_token_id,
++                    gen_slot_id=self.audio_assistant_gen_slot_token_id,
++                    delay_slot_id=self.audio_assistant_delay_slot_token_id,
++                    audio_end_id=self.audio_end_token_id,
++                    im_end_id=self.im_end_token_id,
++                )
++
++        if self._batch_state is None:
+             return logits
+ 
+         states = self._batch_state

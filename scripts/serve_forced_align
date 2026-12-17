@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ulimit -n 65536 2>/dev/null || true
+# Global admitted requests in 1..4096. Per-GPU microbatches remain independent.
+ALIGN_CONCURRENCY="${ALIGN_CONCURRENCY:-256}"
+# Positive per-GPU inference batch size. Larger values increase peak GPU memory.
+ALIGN_BATCH_SIZE="${ALIGN_BATCH_SIZE:-16}"
+ALIGN_BATCH_WAIT_MS="${ALIGN_BATCH_WAIT_MS:-5}"
+ALIGN_CACHE_CLEANUP_MIB="${ALIGN_CACHE_CLEANUP_MIB:-8192}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/project_env.sh"
+export TMPDIR="/tmp"
+export ALIGN_MODEL="${ALIGN_MODEL:-$ROOT/checkpoints/Qwen/Qwen3-ForcedAligner-0.6B-hf}"
+if [[ ! -f "$ALIGN_MODEL/config.json" && -f "$ROOT/../checkpoints/Qwen/Qwen3-ForcedAligner-0.6B-hf/config.json" ]]; then
+  export ALIGN_MODEL="$ROOT/../checkpoints/Qwen/Qwen3-ForcedAligner-0.6B-hf"
+fi
+export ALIGN_CONCURRENCY ALIGN_BATCH_SIZE ALIGN_BATCH_WAIT_MS ALIGN_CACHE_CLEANUP_MIB
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
+cd "$ROOT"
+if [[ "${1:-}" == "--check" ]]; then
+  test -f "$ALIGN_MODEL/config.json"
+  "$ROOT/.venv-align/bin/python" -c 'import torch, transformers; print("Align environment ready", torch.__version__, transformers.__version__)'
+  exit 0
+fi
+exec "$ROOT/.venv-align/bin/python" -m uvicorn src.forced_align_service:app \
+  --host 127.0.0.1 --port "${ALIGN_PORT:-8092}"

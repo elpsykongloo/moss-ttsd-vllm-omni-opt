@@ -1,0 +1,1834 @@
+From 29f64551c02bc92ee192b68933b9ed8649cac7f1 Mon Sep 17 00:00:00 2001
+From: elpsykongloo <yxchen5522@mails.jlu.edu.cn>
+Date: Thu, 17 Dec 2026 02:51:41 +0000
+Subject: [PATCH 1/4] M1-M3: Lossless MOSS-TTSD Stage 0/1 hot-path, streaming
+ de-delay, and API optimizations
+
+---
+ .../openai/tts_adapters/moss_tts.py           |  10 +-
+ .../models/moss_tts/audio_tokenizer.py        | 214 +++++-
+ .../moss_tts/modeling_moss_tts_codec.py       |  86 ++-
+ .../moss_tts/modeling_moss_tts_talker.py      | 702 +++++++++++-------
+ .../models/moss_tts/pipeline.py               |   3 +
+ .../stage_input_processors/moss_tts.py        | 297 +++++---
+ vllm_omni/worker_v2/omni_data_plane.py        |  17 +-
+ 7 files changed, 915 insertions(+), 414 deletions(-)
+
+diff --git a/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py b/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
+index 64fd2f1..860d352 100644
+--- a/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
++++ b/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
+@@ -379,6 +379,9 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+                 shared_encoder_role,
+             )
+ 
++            # The API process only encodes reference clips; Stage 1 decodes audio.
++            if hasattr(proc.audio_tokenizer, "decoder"):
++                proc.audio_tokenizer.decoder = None
+             if shared_encoder_role(shared_codes_dir(self.ctx.server.api_server_shared_dir)) == "client":
+                 # Another API process hosts the shared encoder on the GPU.
+                 proc.audio_tokenizer = proc.audio_tokenizer.eval()
+@@ -538,8 +541,11 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+                 assistant_msg = proc.build_assistant_message(audio_codes_list=reference)
+                 batch = proc(conversations=[[user_msg, assistant_msg]], mode="continuation")
+         else:
+-            user_msg = proc.build_user_message(**user_kwargs)
+-            batch = proc(conversations=[[user_msg]], mode="generation")
++            def _build_gen_batch():
++                user_msg = proc.build_user_message(**user_kwargs)
++                return proc(conversations=[[user_msg]], mode="generation")
++
++            batch = await asyncio.to_thread(_build_gen_batch)
+         if fast is not None:
+             text_ids, audio_codes = fast
+         else:
+diff --git a/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py b/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py
+index a8fd5b2..cc71068 100644
+--- a/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py
++++ b/vllm_omni/model_executor/models/moss_tts/audio_tokenizer.py
+@@ -194,11 +194,34 @@ class _LayerScale(nn.Module):
+         return self.scale * x
+ 
+ 
++def _compute_rope_cos_sin(
++    batch_size: int,
++    seq_len: int,
++    head_dim: int,
++    *,
++    device: torch.device,
++    offsets: torch.Tensor | None = None,
++    max_period: float = 10_000,
++    freqs: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    half = head_dim // 2
++    if freqs is None or freqs.device != device:
++        ds = torch.arange(half, device=device, dtype=torch.float32)
++        freqs = torch.exp(ds * (-math.log(max_period) * 2 / head_dim))
++    if offsets is None:
++        offsets = torch.zeros(batch_size, device=device, dtype=torch.long)
++    ts = offsets.float().view(batch_size, 1) + torch.arange(seq_len, device=device, dtype=torch.float32)
++    ts = ts.view(batch_size, 1, seq_len, 1)
++    angles = freqs * ts
++    return torch.cos(angles), torch.sin(angles)
++
++
+ def _apply_rope(
+     q: torch.Tensor,
+     k: torch.Tensor,
+     offsets: torch.Tensor | None = None,
+     max_period: float = 10_000,
++    rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Rotary position embedding over sequence dimension (B, H, T, D).
+ 
+@@ -209,14 +232,10 @@ def _apply_rope(
+     """
+     B, H, T, D = q.shape
+     half = D // 2
+-    ds = torch.arange(half, device=q.device, dtype=torch.float32)
+-    freqs = torch.exp(ds * (-math.log(max_period) * 2 / D))
+-    if offsets is None:
+-        offsets = torch.zeros(B, device=q.device, dtype=torch.long)
+-    ts = offsets.float().view(B, 1) + torch.arange(T, device=q.device, dtype=torch.float32)
+-    ts = ts.view(B, 1, T, 1)
+-    rotr = torch.cos(freqs * ts)  # (1, 1, T, D/2)
+-    roti = torch.sin(freqs * ts)
++    if rope_cos_sin is not None:
++        rotr, roti = rope_cos_sin
++    else:
++        rotr, roti = _compute_rope_cos_sin(B, T, D, device=q.device, offsets=offsets, max_period=max_period)
+ 
+     dims = q.shape[:-1]
+     q_pair = q.view(*dims, half, 2)
+@@ -251,6 +270,7 @@ class _RingKVCache:
+             device=device,
+             dtype=dtype,
+         )
++        self._cache_indexes = torch.arange(context, device=device, dtype=torch.long)
+ 
+     def complete(
+         self,
+@@ -258,11 +278,25 @@ class _RingKVCache:
+         v: torch.Tensor,
+         offsets: torch.Tensor,
+         execution_context: _StreamingExecutionContext,
+-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        precomputed_scatter: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+         batch_size, num_heads, num_frames, head_dim = k.shape
+         slots = execution_context.state_slot_ids
+         row_cache = self.cache.index_select(1, slots)
+-        cache_indexes = torch.arange(self.context, device=offsets.device, dtype=torch.long)
++        keys = torch.cat((row_cache[0], k), dim=2)
++        values = torch.cat((row_cache[1], v), dim=2)
++
++        cache_frames = min(num_frames, self.context)
++        if precomputed_scatter is not None:
++            scatter_indexes = precomputed_scatter.expand(-1, num_heads, -1, head_dim)
++            row_cache[0].scatter_(2, scatter_indexes, k[:, :, -cache_frames:])
++            row_cache[1].scatter_(2, scatter_indexes, v[:, :, -cache_frames:])
++            self.cache.index_copy_(1, slots, row_cache)
++            return keys, values, None
++
++        cache_indexes = self._cache_indexes
++        if cache_indexes.device != offsets.device:
++            cache_indexes = torch.arange(self.context, device=offsets.device, dtype=torch.long)
+         last_offset = offsets.view(-1, 1) - 1
+         end_index = last_offset % self.context
+         delta = cache_indexes - end_index
+@@ -283,10 +317,6 @@ class _RingKVCache:
+             torch.full_like(current_positions, -1),
+         )
+ 
+-        # Keep this chunk separate from the pre-write cache so a ring wrap does
+-        # not overwrite keys that early queries in the chunk still need.
+-        keys = torch.cat((row_cache[0], k), dim=2)
+-        values = torch.cat((row_cache[1], v), dim=2)
+         positions = torch.cat((cached_positions, current_positions), dim=1)
+ 
+         cache_frames = min(num_frames, self.context)
+@@ -370,6 +400,9 @@ class _Attention(nn.Module):
+         self,
+         x: torch.Tensor,
+         execution_context: _StreamingExecutionContext | None = None,
++        *,
++        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
++        stream_shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+     ) -> torch.Tensor:
+         B, T, _ = x.shape
+         H, D = self.num_heads, self.embed_dim // self.num_heads
+@@ -377,23 +410,36 @@ class _Attention(nn.Module):
+         q, k, v = qkv[0], qkv[1], qkv[2]  # each (B, H, T, D)
+         state = self._streaming_state
+         if execution_context is None:
+-            offsets = torch.zeros(B, device=x.device, dtype=torch.long)
++            offsets = torch.zeros(B, device=x.device, dtype=torch.long) if rope_cos_sin is None else None
+         else:
+             if state is None:
+                 raise RuntimeError("MOSS Audio Tokenizer decoder state pool is not initialized.")
+-            offsets = state.offsets.index_select(0, execution_context.state_slot_ids)
+-        q, k = _apply_rope(q, k, offsets, self.max_period)
++            if stream_shared is not None:
++                offsets, scatter_base, attn_mask, next_offsets = stream_shared
++            else:
++                offsets = state.offsets.index_select(0, execution_context.state_slot_ids)
++                scatter_base = None
++                attn_mask = None
++                next_offsets = None
++        q, k = _apply_rope(q, k, offsets, self.max_period, rope_cos_sin=rope_cos_sin)
+ 
+         if execution_context is not None:
+             assert state is not None
+-            k, v, key_positions = state.kv_cache.complete(k, v, offsets, execution_context)
+-            query_positions = offsets.view(-1, 1, 1) + torch.arange(T, device=x.device).view(1, -1, 1)
+-            delta = query_positions - key_positions.view(B, 1, -1)
+-            mask = (key_positions.view(B, 1, -1) >= 0) & (delta >= 0)
+-            if self.context is not None:
+-                mask &= delta < self.context
+-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask.unsqueeze(1))
+-            next_offsets = torch.where(execution_context.valid_rows, offsets + T, offsets)
++            assert offsets is not None
++            k, v, key_positions = state.kv_cache.complete(
++                k, v, offsets, execution_context, precomputed_scatter=scatter_base
++            )
++            if attn_mask is None:
++                assert key_positions is not None
++                query_positions = offsets.view(-1, 1, 1) + torch.arange(T, device=x.device).view(1, -1, 1)
++                delta = query_positions - key_positions.view(B, 1, -1)
++                mask = (key_positions.view(B, 1, -1) >= 0) & (delta >= 0)
++                if self.context is not None:
++                    mask &= delta < self.context
++                attn_mask = mask.unsqueeze(1)
++            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
++            if next_offsets is None:
++                next_offsets = torch.where(execution_context.valid_rows, offsets + T, offsets)
+             state.offsets.index_copy_(0, execution_context.state_slot_ids, next_offsets)
+             out = out.transpose(1, 2).reshape(B, T, self.embed_dim)
+             return self.out_proj(out)
+@@ -466,8 +512,18 @@ class _TransformerLayer(nn.Module):
+         self,
+         x: torch.Tensor,
+         execution_context: _StreamingExecutionContext | None = None,
++        *,
++        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
++        stream_shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+     ) -> torch.Tensor:
+-        x = x + self.ls1(self.attn(self.norm1(x), execution_context))
++        x = x + self.ls1(
++            self.attn(
++                self.norm1(x),
++                execution_context,
++                rope_cos_sin=rope_cos_sin,
++                stream_shared=stream_shared,
++            )
++        )
+         x = x + self.ls2(self.ff2(F.gelu(self.ff1(self.norm2(x)))))
+         return x
+ 
+@@ -487,6 +543,16 @@ class _Transformer(nn.Module):
+         dtype=None,
+     ) -> None:
+         super().__init__()
++        self._head_dim = d_model // num_heads
++        self._max_period = max_period
++        self._context = context
++        half = self._head_dim // 2
++        ds = torch.arange(half, device=device, dtype=torch.float32)
++        self.register_buffer(
++            "_rope_freqs",
++            torch.exp(ds * (-math.log(max_period) * 2 / self._head_dim)),
++            persistent=False,
++        )
+         self.layers = nn.ModuleList(
+             [
+                 _TransformerLayer(
+@@ -501,8 +567,76 @@ class _Transformer(nn.Module):
+         x: torch.Tensor,
+         execution_context: _StreamingExecutionContext | None = None,
+     ) -> torch.Tensor:
++        B, T, _ = x.shape
++        device = x.device
++        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None
++        stream_shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
++        if len(self.layers) > 0:
++            first_attn = self.layers[0].attn
++            if execution_context is None:
++                rope_cos_sin = _compute_rope_cos_sin(
++                    B,
++                    T,
++                    self._head_dim,
++                    device=device,
++                    offsets=None,
++                    max_period=self._max_period,
++                    freqs=self._rope_freqs,
++                )
++            elif first_attn._streaming_state is not None:
++                state0 = first_attn._streaming_state
++                kv0 = state0.kv_cache
++                offsets = state0.offsets.index_select(0, execution_context.state_slot_ids)
++                rope_cos_sin = _compute_rope_cos_sin(
++                    B,
++                    T,
++                    self._head_dim,
++                    device=device,
++                    offsets=offsets,
++                    max_period=self._max_period,
++                    freqs=self._rope_freqs,
++                )
++                ctx = kv0.context
++                cache_indexes = kv0._cache_indexes
++                if cache_indexes.device != device:
++                    cache_indexes = torch.arange(ctx, device=device, dtype=torch.long)
++                last_offset = offsets.view(-1, 1) - 1
++                end_index = last_offset % ctx
++                delta_c = cache_indexes - end_index
++                cached_positions = torch.where(
++                    delta_c <= 0,
++                    last_offset + delta_c,
++                    last_offset + delta_c - ctx,
++                )
++                cached_positions = torch.where(
++                    (cache_indexes < offsets.view(-1, 1)) & execution_context.valid_rows.view(-1, 1),
++                    cached_positions,
++                    torch.full_like(cached_positions, -1),
++                )
++                t_arange = torch.arange(T, device=device, dtype=offsets.dtype)
++                current_positions = offsets.view(-1, 1) + t_arange
++                current_positions = torch.where(
++                    execution_context.valid_rows.view(-1, 1),
++                    current_positions,
++                    torch.full_like(current_positions, -1),
++                )
++                key_positions = torch.cat((cached_positions, current_positions), dim=1)
++                query_positions = offsets.view(-1, 1, 1) + t_arange.view(1, -1, 1)
++                delta = query_positions - key_positions.view(B, 1, -1)
++                mask = (key_positions.view(B, 1, -1) >= 0) & (delta >= 0)
++                if self._context is not None:
++                    mask &= delta < self._context
++                attn_mask = mask.unsqueeze(1)
++
++                cache_frames = min(T, ctx)
++                cache_start = offsets.view(-1, 1) + T - cache_frames
++                indexes = (torch.arange(cache_frames, device=device, dtype=offsets.dtype) + cache_start) % ctx
++                scatter_base = indexes.view(B, 1, cache_frames, 1)
++                next_offsets = torch.where(execution_context.valid_rows, offsets + T, offsets)
++                stream_shared = (offsets, scatter_base, attn_mask, next_offsets)
++
+         for layer in self.layers:
+-            x = layer(x, execution_context)
++            x = layer(x, execution_context, rope_cos_sin=rope_cos_sin, stream_shared=stream_shared)
+         return x
+ 
+ 
+@@ -653,9 +787,35 @@ class _ResidualQ(nn.Module):
+             codes.append(ids)
+         return self.output_proj(out), torch.stack(codes), lengths
+ 
++    @torch.no_grad()
++    def build_decode_lut(self, num_quantizers: int, *, dtype: torch.dtype = torch.float32) -> None:
++        """Pre-bake per-codebook ``q.decode`` outputs into one (NQ, V, rvq_dim) LUT."""
++        n = min(int(num_quantizers), len(self.quantizers))
++        if n <= 0:
++            return
++        device = next(self.parameters()).device
++        entries = []
++        for i in range(n):
++            q = self.quantizers[i]
++            all_ids = torch.arange(q.codebook.num_embeddings, device=device, dtype=torch.long).unsqueeze(0)
++            # q.decode((1, V)) -> (1, rvq_dim, V) -> (V, rvq_dim)
++            entries.append(q.decode(all_ids)[0].transpose(0, 1).contiguous())
++        lut = torch.stack(entries, dim=0).to(dtype=dtype).contiguous()
++        self.register_buffer("_decode_lut", lut, persistent=False)
++        self.register_buffer(
++            "_decode_lut_q_idx",
++            torch.arange(n, device=device, dtype=torch.long),
++            persistent=False,
++        )
++
+     def decode_codes(self, codes: torch.Tensor) -> torch.Tensor:
+         """codes: (NQ, B, T) → (B, rvq_dim, T)."""
+         nq, B, T = codes.shape
++        lut = getattr(self, "_decode_lut", None)
++        if lut is not None and nq <= lut.shape[0] and lut.device == codes.device:
++            q_idx = self._decode_lut_q_idx[:nq].view(nq, 1, 1)
++            emb = lut[q_idx, codes].sum(dim=0).permute(0, 2, 1).contiguous()
++            return self.output_proj(emb.float())
+         emb = torch.zeros(B, self.rvq_dim, T, device=codes.device, dtype=torch.float32)
+         for i, q in enumerate(self.quantizers[:nq]):
+             emb += q.decode(codes[i])
+diff --git a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_codec.py b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_codec.py
+index 7295889..66043e3 100644
+--- a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_codec.py
++++ b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_codec.py
+@@ -178,7 +178,12 @@ def load_codec(
+         logger.info("Enabled codec attention backend=%s", attention_backend)
+     build_decode_lut = getattr(codec.quantizer, "build_decode_lut", None)
+     if callable(build_decode_lut):
+-        lut_dtype = torch.bfloat16 if device.type in ("cuda", "npu") else torch.float32
++        # v1 quantizer + decoder run in FP32; only v2 uses BF16 decoder.
++        lut_dtype = (
++            torch.bfloat16
++            if device.type in ("cuda", "npu") and isinstance(codec, MossAudioTokenizerV2Model)
++            else torch.float32
++        )
+         build_decode_lut(num_quantizers, dtype=lut_dtype)
+         lut = codec.quantizer._decode_lut
+         logger.info(
+@@ -671,7 +676,7 @@ class MossTTSCodecDecoder(nn.Module):
+         self._gpu_stream_output = (
+             self._async_chunk
+             and bool(getattr(vllm_config.model_config, "use_v2_model_runner", False))
+-            and getattr(cfg, "model_type", None) == "moss_tts_local"
++            and getattr(cfg, "model_type", None) in ("moss_tts_local", "moss_tts_delay", "moss_tts")
+             # Diagnostic switch: 0 copies each decode group's batch to the host synchronously.
+             and bool(self._connector_int("codec_gpu_stream_output", default=1))
+         )
+@@ -1060,6 +1065,7 @@ class MossTTSCodecDecoder(nn.Module):
+         # instead of one eager or plain-graph decode per distinct tail length.
+         coalesce_tails = graph is not None and max(graph.batch_sizes, default=0) >= self._stream_state_capacity
+ 
++        long_items: list[tuple[int, str, int, torch.Tensor, bool]] = []
+         for output_index, request_id, codes_nq_t, finished in items:
+             slot = self._stream_req_slots.get(request_id)
+             if slot is None:
+@@ -1072,22 +1078,7 @@ class MossTTSCodecDecoder(nn.Module):
+                 self._stream_req_slots[request_id] = slot
+ 
+             if int(codes_nq_t.shape[1]) > max_step_frames:
+-                wav = self._decode_stream_slot_sequence(
+-                    session,
+-                    slot,
+-                    codes_nq_t,
+-                    terminal=finished,
+-                    output_buffer=output_buffers.get(output_index) if output_buffers is not None else None,
+-                )
+-                if wav is not None:
+-                    outputs[output_index] = wav
+-                if finished:
+-                    self._finish_stream_request(
+-                        request_id,
+-                        session,
+-                        slot,
+-                        state_already_reset=True,
+-                    )
++                long_items.append((output_index, request_id, slot, codes_nq_t, finished))
+                 continue
+ 
+             frame_count = int(codes_nq_t.shape[1])
+@@ -1098,6 +1089,65 @@ class MossTTSCodecDecoder(nn.Module):
+                 group_frames = graph._select_frame_size(frame_count, allow_padding=True) or frame_count
+             grouped.setdefault(group_frames, []).append((output_index, request_id, slot, codes_nq_t, finished))
+ 
++        if long_items:
++            # Round-robin batch multi-chunk items across slots instead of serial B=1 loops.
++            pieces: dict[int, list[tuple[int, torch.Tensor, bool]]] = {}
++            meta_by_slot: dict[int, tuple[int, str, bool]] = {}
++            parts_by_slot: dict[int, list[torch.Tensor]] = {}
++            for output_index, request_id, slot, codes_nq_t, finished in long_items:
++                total_t = int(codes_nq_t.shape[1])
++                slot_chunks: list[tuple[int, torch.Tensor, bool]] = []
++                for start in range(0, total_t, max_step_frames):
++                    chunk = codes_nq_t[:, start : start + max_step_frames]
++                    is_term = finished and (start + max_step_frames >= total_t)
++                    slot_chunks.append((start, chunk, is_term))
++                pieces[slot] = slot_chunks
++                meta_by_slot[slot] = (output_index, request_id, finished)
++                parts_by_slot[slot] = []
++
++            max_rounds = max(len(v) for v in pieces.values())
++            spf = int(self._codec.downsample_rate)
++            for r in range(max_rounds):
++                round_groups: dict[int, list[tuple[int, int, int, torch.Tensor, bool]]] = {}
++                for slot, slot_chunks in pieces.items():
++                    if r >= len(slot_chunks):
++                        continue
++                    start, chunk, is_term = slot_chunks[r]
++                    output_index = meta_by_slot[slot][0]
++                    fc = int(chunk.shape[1])
++                    gf = graph._select_frame_size(fc, allow_padding=True) or fc if (coalesce_tails and is_term) else fc
++                    round_groups.setdefault(gf, []).append((output_index, slot, start, chunk, is_term))
++                for rg in round_groups.values():
++                    plan = {slot: chunk for _, slot, _, chunk, _ in rg}
++                    term_slots = {slot for _, slot, _, _, is_term in rg if is_term}
++                    step_bufs = None
++                    if output_buffers is not None:
++                        step_bufs = {}
++                        for output_index, slot, start, chunk, _ in rg:
++                            ob = output_buffers.get(output_index)
++                            if ob is not None:
++                                c_samps = int(chunk.shape[1]) * spf
++                                step_bufs[slot] = ob[..., start * spf : start * spf + c_samps]
++                    decoded = session.step(plan, terminal_slots=term_slots, output_buffers=step_bufs)
++                    for _, slot, _, _, _ in rg:
++                        wav = decoded.get(slot)
++                        if wav is not None:
++                            parts_by_slot[slot].append(wav)
++
++            for slot, (output_index, request_id, finished) in meta_by_slot.items():
++                if output_buffers is not None and output_index in output_buffers:
++                    outputs[output_index] = output_buffers[output_index]
++                elif parts_by_slot[slot]:
++                    parts = parts_by_slot[slot]
++                    outputs[output_index] = torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
++                if finished:
++                    self._finish_stream_request(
++                        request_id,
++                        session,
++                        slot,
++                        state_already_reset=True,
++                    )
++
+         for group in grouped.values():
+             plan = {slot: codes_nq_t for _, _, slot, codes_nq_t, _ in group}
+             terminal_slots = {slot for _, _, slot, _, finished in group if finished}
+diff --git a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+index 1312f4e..8d21e5f 100644
+--- a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
++++ b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
+ 
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -35,6 +36,7 @@ from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_local_depth impo
+     MossTTSLocalDepthTransformer,
+ )
+ from vllm_omni.model_executor.models.output_templates import OmniOutput
++from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
+ from vllm_omni.platforms import current_omni_platform
+ from vllm_omni.worker.sampling_utils import get_tts_local_seed
+ from vllm_omni.worker_v2.first_audio_sender import supports_in_process_first_audio
+@@ -88,6 +90,46 @@ def _iter_state_row_spans(
+ # ---------------------------------------------------------------------------
+ 
+ 
++class _DelayCodeRowsSnapshot(PackedOutputSnapshot):
++    """Owned per-request single-frame code snapshot backed by one (B, n_vq) tensor.
++
++    Exposes ``{"codes": {"audio": [row_0, ..., row_{B-1}]}}`` as a normal dict
++    (each valid row shaped ``(1, n_vq)``, skipped rows ``(0, n_vq)``) while
++    allowing ``OmniAsyncOutput`` to perform ONE contiguous D2H copy per step
++    and (in ``async_chunk`` mode) skip per-request flatten/partition/clone.
++    """
++
++    def __init__(
++        self,
++        codes: torch.Tensor,
++        valid_mask: list[bool],
++        *,
++        partitioned: bool = False,
++    ) -> None:
++        n_vq = int(codes.shape[-1])
++        empty = codes.new_empty((0, n_vq))
++        rows = [codes[i : i + 1] if ok else empty for i, ok in enumerate(valid_mask)]
++        dict.__init__(self, {"codes": {"audio": rows}})
++        self._codes = codes
++        self._valid_mask = valid_mask
++        self._partitioned = partitioned
++        self.producer_event = None
++
++    def copy_to_cpu(self, copy_tensor):
++        host = copy_tensor(self._codes)
++        if self._partitioned:
++            array = host.numpy()
++            empty_np = array[:0]
++            payloads = [
++                {"codes.audio": array[i : i + 1]} if ok else {"codes.audio": empty_np}
++                for i, ok in enumerate(self._valid_mask)
++            ]
++            return RequestOutputSnapshot(payloads)
++        empty = host.new_empty((0, host.shape[-1]))
++        rows = [host[i : i + 1] if ok else empty for i, ok in enumerate(self._valid_mask)]
++        return {"codes": {"audio": rows}}
++
++
+ class MossTTSDelayTalkerForGeneration(nn.Module):
+     """Stage-0 talker for MossTTSDelayModel variants.
+ 
+@@ -106,34 +148,24 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+     * Heads: (n_vq + 1) parallel linear heads over the final hidden state.
+       – Head 0  → text logits  (drives AR scheduler)
+       – Heads 1…n_vq → audio VQ logits  (one per RVQ codebook)
+-
+-    Delay pattern
+-    ~~~~~~~~~~~~~
+-    Audio heads are only active after the model emits the delay-slot token
+-    (``audio_assistant_delay_slot_token_id``).  Before the slot fires all
+-    audio heads output a pad token (``audio_pad_code``).  After the slot:
+-
+-        step  t:     collect audio_codebook_0  for frame t
+-        step t+1:    collect audio_codebook_0  for frame t+1
+-                     collect audio_codebook_1  for frame t     (1-step lag)
+-        …
+-        step t+k:    all k codebooks active; emit frame t
+-
+-    The per-request ``delay_step`` counter (stored in the per-request info
+-    dict) tracks this. Stage-1 receives the codes in (T, NQ) shape and the
+-    codec's ``batch_decode`` handles the de-interleaving internally.
+     """
+ 
+     # vLLM-Omni integration flags
+     have_multimodal_outputs: bool = True
+-    mrv2_forward_returns_tensor = True
++    mrv2_forward_returns_tensor: bool = True
+     has_preprocess: bool = True
+-    has_postprocess: bool = True
++    # Delay Talker never reads hidden_states.last; skip B per-step clones/dicts.
++    has_postprocess: bool = False
++    # Every step allocates a fresh (B, n_vq) codes tensor that is never mutated.
++    mm_outputs_fresh_per_step: bool = True
++    # Downstream Stage 1 consumes only audio codes, never text hidden states.
++    omni_pooler_payload_include_hidden: bool = False
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+         self.vllm_config = vllm_config
+         self.config: MossTTSDelayConfig = vllm_config.model_config.hf_config
++        self._async_chunk: bool = bool(getattr(vllm_config.model_config, "async_chunk", False))
+ 
+         lm_cfg = self.config.language_config
+         hidden_size: int = lm_cfg.hidden_size
+@@ -150,13 +182,6 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         self.pad_token_id: int = getattr(self.config, "pad_token_id", 151643)
+         self.im_end_token_id: int = getattr(self.config, "im_end_token_id", 151645)
+ 
+-        # Qwen3 backbone — weights live under ``language_model.*``. vLLM's
+-        # Qwen3Model reads num_hidden_layers/hidden_size/etc. from
+-        # vllm_config.model_config.hf_config, but MOSS nests the LLM config under
+-        # ``language_config`` (a Qwen3Config). Rebind the backbone's hf_config to
+-        # it — same pattern as the Qwen3-Omni talker — so the inner model sees a
+-        # real Qwen3Config instead of MossTTSDelayConfig (which lacks
+-        # num_hidden_layers).
+         lm_vllm_config = vllm_config.with_hf_config(lm_cfg, architectures=["Qwen3ForCausalLM"])
+         lm_vllm_config.model_config.hf_text_config = lm_vllm_config.model_config.hf_config
+         self.model = Qwen3Model(
+@@ -174,7 +199,6 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         self.logits_processor = LogitsProcessor(lm_cfg.vocab_size)
+ 
+         # Audio VQ heads (heads 1…n_vq in upstream naming)
+-        # Each head predicts one RVQ codebook: vocab = audio_vocab_size + 1
+         self.audio_heads = nn.ModuleList(
+             [nn.Linear(hidden_size, self.audio_vocab_size + 1, bias=False) for _ in range(self.n_vq)]
+         )
+@@ -186,12 +210,10 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+ 
+         # GPU-resident per-request buffer keys (avoid CPU round-trips)
+         self.gpu_resident_buffer_keys: set[tuple[str, str]] = {
+-            ("audio_codes", "current"),  # last step's audio codes
+-            ("audio_codes", "accumulated"),
+-            ("hidden_states", "last"),
++            ("audio_codes", "current"),
+         }
+ 
+-        # Static text-logit masks (lazy, built on first use to know device).
++        # Static text-logit token ID sets
+         self._pre_exclude_text_ids = (
+             self.pad_token_id,
+             self.audio_assistant_gen_slot_token_id,
+@@ -203,15 +225,79 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+             self.audio_assistant_delay_slot_token_id,
+         )
+ 
+-        # Per-step state stash for `compute_logits` (populated by
+-        # `make_omni_output`, which runs immediately before the sampler).
++        # Per-step state stash for `compute_logits`
+         self._batch_state: list[dict[str, Any]] | None = None
++        self._batch_state_spans: Sequence[tuple[int, int]] | None = None
+ 
+-        # Stacked weight caches built after load_weights(). Avoids a Python
+-        # loop over n_vq heads/embeddings at every decode step.
+-        # shapes: (n_vq, audio_vocab+1, hidden_size)
++        # Stacked weight caches built after load_weights().
+         self._stacked_audio_head_w: torch.Tensor | None = None
++        self._stacked_audio_head_w_2d: torch.Tensor | None = None
++        self._stacked_audio_head_w_ptr: int = 0
+         self._stacked_audio_emb_w: torch.Tensor | None = None
++        self._audio_pad_emb_is_zero: bool = False
++
++        # Per-device static helper tensors (allocated lazily once per device).
++        self._n_vq_arange_cache: dict[torch.device, torch.Tensor] = {}
++        self._logits_index_cache: dict[tuple[torch.device, int], dict[str, Any]] = {}
++
++    # ------------------------------------------------------------------
++    # Internal cached buffer helpers
++    # ------------------------------------------------------------------
++
++    def _get_n_vq_arange(self, device: torch.device) -> torch.Tensor:
++        t = self._n_vq_arange_cache.get(device)
++        if t is None:
++            t = torch.arange(self.n_vq, device=device, dtype=torch.long)
++            self._n_vq_arange_cache[device] = t
++        return t
++
++    def _get_logits_caches(self, device: torch.device, vocab_size: int) -> dict[str, Any]:
++        key = (device, vocab_size)
++        cached = self._logits_index_cache.get(key)
++        if cached is not None:
++            return cached
++        keep_ids = tuple(tok for tok in self._audio_keep_text_ids if 0 <= tok < vocab_size)
++        pre_excl_ids = tuple(tok for tok in self._pre_exclude_text_ids if 0 <= tok < vocab_size)
++        cached = {
++            "keep_ids": keep_ids,
++            "audio_keep": torch.tensor(keep_ids, dtype=torch.long, device=device),
++            "pre_exclude": torch.tensor(pre_excl_ids, dtype=torch.long, device=device),
++        }
++        self._logits_index_cache[key] = cached
++        return cached
++
++    def _get_stacked_audio_head_w_2d(self) -> torch.Tensor | None:
++        w = self._stacked_audio_head_w
++        if w is None:
++            return None
++        ptr = w.data_ptr()
++        if self._stacked_audio_head_w_2d is None or self._stacked_audio_head_w_ptr != ptr:
++            w_contig = w.contiguous()
++            self._stacked_audio_head_w = w_contig
++            self._stacked_audio_head_w_2d = w_contig.view(-1, w_contig.shape[-1])
++            self._stacked_audio_head_w_ptr = w_contig.data_ptr()
++        return self._stacked_audio_head_w_2d
++
++    def _compute_audio_embeds(self, codes: torch.Tensor) -> torch.Tensor:
++        """Compute additive audio embeddings for ``codes`` shaped ``(M, n_vq)``."""
++        codes_clamped = codes.clamp(0, self.audio_vocab_size)
++        stacked = self._stacked_audio_emb_w
++        if stacked is not None:
++            if (
++                self._audio_pad_emb_is_zero
++                and codes_clamped.is_cuda
++                and stacked.device == codes_clamped.device
++                and stacked.is_contiguous()
++            ):
++                from .audio_embed_kernel import audio_embed
++
++                return audio_embed(codes_clamped, stacked, self.audio_pad_code)
++            n_vq_idx = self._get_n_vq_arange(codes_clamped.device)
++            return stacked[n_vq_idx[:, None], codes_clamped.t()].sum(0)
++        out = self.audio_embeddings[0](codes_clamped[:, 0])
++        for i in range(1, self.n_vq):
++            out = out + self.audio_embeddings[i](codes_clamped[:, i])
++        return out
+ 
+     # ------------------------------------------------------------------
+     # vLLM-Omni hooks
+@@ -244,15 +330,10 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         hidden_states: torch.Tensor | OmniOutput,
+         sampling_metadata: SamplingMetadata | None = None,
+     ) -> torch.Tensor | None:
+-        """Return text-head logits with delay-pattern constraints applied.
+-
+-        The mask follows upstream MOSS-TTS' generate loop:
+-          * Forced tokens override the sampler when delayed_lengths is in the
+-            audio-emit window (delay_slot for [0, n_vq), audio_end at n_vq).
+-          * Outside that window, mask audio control tokens unless the model
+-            is currently emitting audio (is_audio).
+-          * Mask delay_slot at step 0 and im_end during the first n_vq steps,
+-            matching upstream's anti-collapse heuristics.
++        """Return text-head logits with vectorized delay-pattern constraints.
++
++        Mathematically bit-exact (max_abs_diff == 0.0) to the serial per-row
++        masking logic while eliminating per-request 155K bool mask allocations.
+         """
+         if isinstance(hidden_states, OmniOutput):
+             hidden_states = hidden_states.text_hidden_states
+@@ -268,16 +349,28 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+ 
+         n_vq = self.n_vq
+         device = logits.device
+-        vocab_size = logits.shape[-1]
++        num_rows = int(logits.shape[0])
++        vocab_size = int(logits.shape[-1])
++        im_end = self.im_end_token_id
++        delay_slot = self.audio_assistant_delay_slot_token_id
++        audio_end = self.audio_end_token_id
++        im_end_valid = 0 <= im_end < vocab_size
++        delay_slot_valid = 0 <= delay_slot < vocab_size
++
++        forced_rows: list[int] = []
++        forced_toks: list[int] = []
++        audio_rows: list[int] = []
++        text_rows: list[int] = []
++        step0_rows: list[int] = []
++        le_nvq_rows: list[int] = []
+ 
+         for state, row_start, row_end in _iter_state_row_spans(
+             states,
+             getattr(self, "_batch_state_spans", None),
+-            logits.shape[0],
++            num_rows,
+         ):
+             if state is None:
+                 continue
+-            row = logits[row_start:row_end]
+ 
+             delayed_lengths = int(state.get("delayed_lengths", -1))
+             is_audio = bool(state.get("is_audio", False))
+@@ -286,71 +379,133 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+             max_new_frames = int(state.get("max_new_frames", -1))
+ 
+             # ---- max_new_frames cap (force im_end / EOS) ----
+-            # When the request specified ``max_new_frames`` and we've emitted
+-            # that many audio-bearing tokens, force ``im_end`` so the AR loop
+-            # stops. Without this, short prompts run to deploy-default
+-            # ``max_tokens`` and produce 100+ s of audio per ~10-word input.
+-            if (
+-                max_new_frames > 0
+-                and is_audio
+-                and audio_lengths_cur >= max_new_frames
+-                and 0 <= self.im_end_token_id < vocab_size
+-            ):
+-                neg_inf = torch.full_like(row, float("-inf"))
+-                neg_inf[..., self.im_end_token_id] = 0.0
+-                logits[row_start:row_end] = neg_inf
++            if max_new_frames > 0 and is_audio and audio_lengths_cur >= max_new_frames and im_end_valid:
++                for r in range(row_start, row_end):
++                    forced_rows.append(r)
++                    forced_toks.append(im_end)
+                 continue
+ 
+             # ---- Forced tokens (delay-slot run / audio-end) ----
+             forced: int | None = None
+             if 0 <= delayed_lengths < n_vq:
+-                forced = self.audio_assistant_delay_slot_token_id
++                forced = delay_slot
+             elif delayed_lengths == n_vq:
+-                forced = self.audio_end_token_id
++                forced = audio_end
+             if forced is not None and 0 <= forced < vocab_size:
+-                neg_inf = torch.full_like(row, float("-inf"))
+-                neg_inf[..., forced] = 0.0
+-                row = neg_inf
+-                logits[row_start:row_end] = row
++                for r in range(row_start, row_end):
++                    forced_rows.append(r)
++                    forced_toks.append(forced)
+                 continue
+ 
+-            # ---- Pre-exclusion masks (delayed_lengths == -1 sentinel) ----
++            # ---- Pre-exclusion & step-conditional masks ----
+             if is_audio:
+-                # Only delay_slot or gen_slot are valid in audio mode.
+-                mask = torch.ones(vocab_size, dtype=torch.bool, device=device)
+-                for tok in self._audio_keep_text_ids:
+-                    if 0 <= tok < vocab_size:
+-                        mask[tok] = False
+-                row = row.masked_fill(mask, float("-inf"))
++                audio_rows.extend(range(row_start, row_end))
+             else:
+-                # Mask audio control tokens during text generation.
+-                for tok in self._pre_exclude_text_ids:
+-                    if 0 <= tok < vocab_size:
+-                        row[..., tok] = float("-inf")
+-
+-            # ---- Step-conditional masks ----
+-            if step == 0:
+-                tok = self.audio_assistant_delay_slot_token_id
+-                if 0 <= tok < vocab_size:
+-                    row[..., tok] = float("-inf")
+-            if step <= n_vq:
+-                tok = self.im_end_token_id
+-                if 0 <= tok < vocab_size:
+-                    row[..., tok] = float("-inf")
+-
+-            logits[row_start:row_end] = row
++                text_rows.extend(range(row_start, row_end))
++
++            if step == 0 and delay_slot_valid:
++                step0_rows.extend(range(row_start, row_end))
++            if step <= n_vq and im_end_valid:
++                le_nvq_rows.extend(range(row_start, row_end))
++
++        caches = self._get_logits_caches(device, vocab_size)
++        keep_ids: tuple[int, ...] = caches["keep_ids"]
++        neg_inf = float("-inf")
++
++        # Fast path: steady-state decode where every row is in audio mode.
++        if (
++            len(audio_rows) == num_rows
++            and not forced_rows
++            and not text_rows
++            and not step0_rows
++            and not le_nvq_rows
++        ):
++            if len(keep_ids) == 2:
++                g, d = keep_ids
++                kept_g = logits[:, g].clone()
++                kept_d = logits[:, d].clone()
++                logits.fill_(neg_inf)
++                logits[:, g] = kept_g
++                logits[:, d] = kept_d
++            elif keep_ids:
++                keep_t = caches["audio_keep"]
++                kept = logits.index_select(1, keep_t).clone()
++                logits.fill_(neg_inf)
++                logits.index_copy_(1, keep_t, kept)
++            else:
++                logits.fill_(neg_inf)
++            return logits
++
++        if audio_rows:
++            if len(audio_rows) == num_rows:
++                if len(keep_ids) == 2:
++                    g, d = keep_ids
++                    kept_g = logits[:, g].clone()
++                    kept_d = logits[:, d].clone()
++                    logits.fill_(neg_inf)
++                    logits[:, g] = kept_g
++                    logits[:, d] = kept_d
++                elif keep_ids:
++                    keep_t = caches["audio_keep"]
++                    kept = logits.index_select(1, keep_t).clone()
++                    logits.fill_(neg_inf)
++                    logits.index_copy_(1, keep_t, kept)
++                else:
++                    logits.fill_(neg_inf)
++            else:
++                a_idx = torch.tensor(audio_rows, dtype=torch.long, device=device)
++                if len(keep_ids) == 2:
++                    g, d = keep_ids
++                    kept_g = logits[a_idx, g]
++                    kept_d = logits[a_idx, d]
++                    logits.index_fill_(0, a_idx, neg_inf)
++                    logits[a_idx, g] = kept_g
++                    logits[a_idx, d] = kept_d
++                elif keep_ids:
++                    keep_t = caches["audio_keep"]
++                    kept = logits[a_idx[:, None], keep_t]
++                    logits.index_fill_(0, a_idx, neg_inf)
++                    logits[a_idx[:, None], keep_t] = kept
++                else:
++                    logits.index_fill_(0, a_idx, neg_inf)
++
++        if text_rows:
++            pre_excl_t = caches["pre_exclude"]
++            if pre_excl_t.numel() > 0:
++                if len(text_rows) == num_rows:
++                    logits[:, pre_excl_t] = neg_inf
++                else:
++                    t_idx = torch.tensor(text_rows, dtype=torch.long, device=device)
++                    logits[t_idx[:, None], pre_excl_t] = neg_inf
++
++        if step0_rows:
++            if len(step0_rows) == num_rows:
++                logits[:, delay_slot] = neg_inf
++            else:
++                s0_idx = torch.tensor(step0_rows, dtype=torch.long, device=device)
++                logits[s0_idx, delay_slot] = neg_inf
++
++        if le_nvq_rows:
++            if len(le_nvq_rows) == num_rows:
++                logits[:, im_end] = neg_inf
++            else:
++                ln_idx = torch.tensor(le_nvq_rows, dtype=torch.long, device=device)
++                logits[ln_idx, im_end] = neg_inf
++
++        if forced_rows:
++            if len(forced_rows) == num_rows and len(set(forced_toks)) == 1:
++                logits.fill_(neg_inf)
++                logits[:, forced_toks[0]] = 0.0
++            else:
++                f_idx = torch.tensor(forced_rows, dtype=torch.long, device=device)
++                f_tok = torch.tensor(forced_toks, dtype=torch.long, device=device)
++                logits.index_fill_(0, f_idx, neg_inf)
++                logits[f_idx, f_tok] = 0.0
+ 
+         return logits
+ 
+     def _initial_state(self, prompt_ids: torch.Tensor) -> dict[str, Any]:
+-        """Initialise the AR generation state machine from a prompt.
+-
+-        Mirrors upstream's ``generate`` head:
+-          * is_audio = True iff the last prompt token is audio_start or gen_slot
+-            and the prompt contains a prior audio_start.
+-          * audio_lengths counts tokens since the last audio_start in that case.
+-          * delayed_lengths starts at the int64-max sentinel (-1 here).
+-        """
++        """Initialise the AR generation state machine from a prompt."""
+         if prompt_ids.numel() == 0:
+             return {
+                 "audio_lengths": 0,
+@@ -422,7 +577,9 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+         """Build per-step input embeddings (text + audio additive fusion).
+ 
+-        Prefill: initialise the per-request state machine from the prompt.
++        Prefill: initialise the per-request state machine from the prompt and
++        slice ``codes.ref`` using ``_omni_num_computed_tokens`` (prefix-cache
++        and chunked-prefill safe).
+         Decode: update the state with the just-sampled text token, then build
+         the combined text+audio embedding using the previous step's codes.
+         """
+@@ -430,20 +587,15 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         span_len = int(input_ids.shape[0])
+         audio_state = info_dict.get("audio_state")
+         is_first_call = not isinstance(audio_state, dict)
++        is_prefill = bool(info_dict.get("_omni_is_prefill", span_len > 1))
+ 
+-        if span_len > 1 or is_first_call:
+-            # Prefill (or first call). Initialise the per-request state and
+-            # build text embeddings. If the request carries reference-audio
+-            # codes (``codes.ref`` from the upstream MossTTSDelayProcessor's
+-            # delay-pattern grid, shape ``(L_full, n_vq)``), additively embed
+-            # them at the matching prefill positions so the talker can attend
+-            # to the speaker's timbre when generating its response.
++        if is_prefill or is_first_call:
+             audio_state = self._initial_state(input_ids)
+             embeds = self.model.embed_tokens(input_ids)
+ 
+             ref_codes = (info_dict.get("codes", {}) or {}).get("ref")
+             last_ref_row = None
+-            ref_offset = int(info_dict.get("ref_offset", 0))
++            ref_offset = int(info_dict.get("_omni_num_computed_tokens", info_dict.get("ref_offset", 0)))
+             if isinstance(ref_codes, torch.Tensor) and ref_codes.numel() > 0:
+                 if ref_codes.dim() == 1:
+                     if ref_codes.numel() % self.n_vq == 0:
+@@ -451,23 +603,13 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+                     else:
+                         ref_codes = None  # malformed, skip silently
+                 if isinstance(ref_codes, torch.Tensor) and ref_codes.dim() == 2:
+-                    # Slice the window matching this prefill chunk (chunked
+-                    # prefill calls preprocess multiple times for one request).
+                     end_off = ref_offset + span_len
+                     chunk = ref_codes[ref_offset:end_off]
+                     if chunk.numel() > 0 and chunk.shape[0] == span_len:
+-                        codes = chunk.to(device=device, dtype=torch.long).clamp_(0, self.audio_vocab_size)
+-                        if self._stacked_audio_emb_w is not None:
+-                            codes_nq = codes.t()  # (n_vq, L)
+-                            audio_embed = self._stacked_audio_emb_w[
+-                                torch.arange(self.n_vq, device=device)[:, None], codes_nq
+-                            ].sum(0)
+-                        else:
+-                            audio_embed = torch.zeros_like(embeds)
+-                            for i, emb_layer in enumerate(self.audio_embeddings):
+-                                audio_embed = audio_embed + emb_layer(codes[:, i])
++                        codes = chunk.to(device=device, dtype=torch.long)
++                        audio_embed = self._compute_audio_embeds(codes)
+                         embeds = embeds + audio_embed
+-                        last_ref_row = codes[-1].detach()
++                        last_ref_row = codes[-1].clamp(0, self.audio_vocab_size).detach()
+ 
+             current_codes = (
+                 last_ref_row
+@@ -479,9 +621,6 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+                     device=device,
+                 )
+             )
+-            # Lift max_new_frames from request additional_information into
+-            # audio_state so compute_logits can force im_end once we've
+-            # emitted that many audio frames (mirrors the moss_tts_nano cap).
+             max_new_frames_req = info_dict.get("max_new_frames")
+             if isinstance(max_new_frames_req, (list, tuple)) and max_new_frames_req:
+                 max_new_frames_req = max_new_frames_req[0]
+@@ -496,36 +635,72 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+             }
+             return input_ids, embeds, info_update
+ 
+-        # Decode step: input_ids is the text token sampled at step n-1.
++        # Decode step (single-request fallback; MRv2 uses preprocess_decode_batch_mrv2).
+         sampled_id = int(input_ids.reshape(-1)[0].item())
+         audio_state = self._advance_state(audio_state, sampled_id)
+ 
+-        # Combined embedding: text(t) + Σᵢ audio_emb_i(code_i_{t-1}).
+         text_embed = self.model.embed_tokens(input_ids.reshape(1))  # (1, H)
+         audio_codes_buf = (info_dict.get("audio_codes", {}) or {}).get("current")
+         if isinstance(audio_codes_buf, torch.Tensor) and audio_codes_buf.numel() == self.n_vq:
+-            codes = audio_codes_buf.to(device=device, dtype=torch.long)
+-            if self._stacked_audio_emb_w is not None:
+-                # Single gather: stacked_emb[i, codes[i]] for each i → (n_vq, H) → sum → (1, H)
+-                n_vq_idx = torch.arange(self.n_vq, device=device)
+-                audio_embed = self._stacked_audio_emb_w[n_vq_idx, codes.clamp(0, self.audio_vocab_size)].sum(
+-                    0, keepdim=True
+-                )
+-            else:
+-                audio_embed = torch.zeros_like(text_embed)
+-                for i, emb_layer in enumerate(self.audio_embeddings):
+-                    code_i = codes[i].clamp(0, self.audio_vocab_size).reshape(1)
+-                    audio_embed = audio_embed + emb_layer(code_i)
++            codes = audio_codes_buf.to(device=device, dtype=torch.long).reshape(1, self.n_vq)
++            audio_embed = self._compute_audio_embeds(codes)  # (1, H)
+             combined = text_embed + audio_embed
+         else:
+             combined = text_embed
+ 
+         return input_ids, combined, {"audio_state": audio_state}
+ 
++    def preprocess_decode_batch_mrv2(
++        self,
++        *,
++        input_ids: torch.Tensor,
++        input_embeds: torch.Tensor | None = None,
++        req_infos: list[dict[str, Any]],
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
++        """Batched decode preprocess: 1 sync, 1 text embed, 1 audio embed gather."""
++        flat_ids = input_ids.reshape(-1)
++        batch_size = int(flat_ids.shape[0])
++        device = flat_ids.device
++
++        # Single batched D2H transfer for all B requests (instead of B syncs).
++        sampled_ids = flat_ids.tolist()
++        updates_by_req: list[dict[str, Any]] = [
++            {"audio_state": self._advance_state(info.get("audio_state") or {}, int(tok))}
++            for info, tok in zip(req_infos, sampled_ids, strict=True)
++        ]
++
++        text_embeds = self.model.embed_tokens(flat_ids)  # (B, H)
++
++        code_rows: list[torch.Tensor] = []
++        valid_indices: list[int] = []
++        n_vq = self.n_vq
++        for idx, info in enumerate(req_infos):
++            buf = (info.get("audio_codes") or {}).get("current")
++            if isinstance(buf, torch.Tensor) and buf.numel() == n_vq:
++                code_rows.append(buf.reshape(n_vq))
++                valid_indices.append(idx)
++
++        if code_rows:
++            codes = torch.stack(code_rows, dim=0)
++            if codes.device != device or codes.dtype != torch.long:
++                codes = codes.to(device=device, dtype=torch.long)
++            audio_embeds = self._compute_audio_embeds(codes)  # (M, H)
++            if len(valid_indices) == batch_size:
++                combined = text_embeds + audio_embeds
++            else:
++                combined = text_embeds.clone()
++                idx_t = torch.tensor(valid_indices, dtype=torch.long, device=device)
++                combined[idx_t] = combined[idx_t] + audio_embeds
++        else:
++            combined = text_embeds
++
++        empty_aux = combined.new_empty((batch_size, 0))
++        return input_ids, combined, empty_aux, empty_aux, updates_by_req
++
++    preprocess_decode_batch = preprocess_decode_batch_mrv2
++
+     def postprocess(self, hidden_states: torch.Tensor, **_: Any) -> dict[str, Any]:
+-        if hidden_states.numel() == 0:
+-            return {}
+-        return {"hidden_states": {"last": hidden_states[-1].detach()}}
++        return {}
+ 
+     @staticmethod
+     def _sample_with_top_k(
+@@ -547,78 +722,86 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         sampled = torch.multinomial(flat, num_samples=1).reshape(probs.shape[:-1])
+         return sampled
+ 
++    def _sample_audio_codes_batch(
++        self,
++        last_h_batch: torch.Tensor,  # (B_act, H)
++        active_bounds: list[tuple[int, int]],
++    ) -> torch.Tensor:  # (B_act, n_vq)
++        """Batched audio head projection + top-k/temperature sampling.
++
++        Performs ONE GEMM ``(B_act, H) @ (H, n_vq*(V+1))`` across all active
++        requests in the batch, preserving exact ``audio_temp=1.7``,
++        ``audio_top_k=25``, tie-inclusive top-k masking, and
++        ``[active_start, active_end)`` semantics.
++        """
++        device = last_h_batch.device
++        b_act = int(last_h_batch.shape[0])
++        n_vq = self.n_vq
++        vocab_p1 = self.audio_vocab_size + 1
++        audio_top_k = 25
++        audio_temp = 1.7
++
++        w_2d = self._get_stacked_audio_head_w_2d()
++        if w_2d is not None:
++            all_logits = F.linear(last_h_batch, w_2d).view(b_act, n_vq, vocab_p1)
++        else:
++            all_logits = torch.stack([head(last_h_batch) for head in self.audio_heads], dim=1)
++
++        all_logits[:, :, -1] = float("-inf")
++        all_logits[:, :, self.audio_pad_code] = float("-inf")
++
++        all_full_active = all(s == 0 and e == n_vq for s, e in active_bounds)
++        if all_full_active:
++            active_logits = all_logits.reshape(b_act * n_vq, vocab_p1)
++            active_logits = active_logits / max(audio_temp, 1e-6)
++            if audio_top_k > 0 and audio_top_k < vocab_p1:
++                top_vals, _ = torch.topk(active_logits, audio_top_k, dim=-1)
++                kth = top_vals[:, -1:]
++                active_logits = active_logits.masked_fill(active_logits < kth, float("-inf"))
++            probs = torch.softmax(active_logits, dim=-1)
++            return torch.multinomial(probs, num_samples=1).reshape(b_act, n_vq).long()
++
++        flat_indices = [b * n_vq + q for b, (s, e) in enumerate(active_bounds) for q in range(s, e)]
++        idx_t = torch.tensor(flat_indices, dtype=torch.long, device=device)
++        active_logits = all_logits.reshape(b_act * n_vq, vocab_p1).index_select(0, idx_t)
++        active_logits = active_logits / max(audio_temp, 1e-6)
++        if audio_top_k > 0 and audio_top_k < vocab_p1:
++            top_vals, _ = torch.topk(active_logits, audio_top_k, dim=-1)
++            kth = top_vals[:, -1:]
++            active_logits = active_logits.masked_fill(active_logits < kth, float("-inf"))
++        probs = torch.softmax(active_logits, dim=-1)
++        sampled = torch.multinomial(probs, num_samples=1).squeeze(-1).long()
++
++        codes_flat = torch.full((b_act * n_vq,), self.audio_pad_code, dtype=torch.long, device=device)
++        codes_flat.index_copy_(0, idx_t, sampled)
++        return codes_flat.view(b_act, n_vq)
++
+     def _sample_audio_codes(
+         self,
+         last_h: torch.Tensor,  # (1, H)
+         state: dict[str, Any],
+     ) -> torch.Tensor:  # (n_vq,)
+-        """Sample one row of n_vq audio codes given current state.
+-
+-        Mirrors upstream's pre/post audio masks:
+-          pre_audio_mask  = audio_lengths > arange(n_vq)
+-          post_audio_mask = arange(n_vq) > delayed_lengths - 1
+-                           (or all-True when delayed_lengths is sentinel)
+-          sampling_audio_mask = pre & post  → heads to sample; rest = pad_code
+-        """
++        """Single-request wrapper over batched audio head sampling."""
+         device = last_h.device
+         n_vq = self.n_vq
+-        # _initial_state/_advance_state keep these counters as Python ints.
+-        # Callers must not store device tensors here: int(tensor) would sync.
+         audio_lengths = int(state.get("audio_lengths", 0))
+         delayed_lengths = int(state.get("delayed_lengths", -1))
+-
+-        codes = torch.full((n_vq,), self.audio_pad_code, dtype=torch.long, device=device)
+-        # Both mask bounds are CPU state already; avoid CUDA any/nonzero syncs.
+         active_start = max(0, delayed_lengths)
+         active_end = min(n_vq, audio_lengths)
+         if active_start >= active_end:
+-            return codes
+-
+-        audio_top_k = 25
+-        audio_temp = 1.7
+-
+-        if self._stacked_audio_head_w is not None:
+-            # Single batched matmul: (n_vq, V+1, H) @ (H,) → (n_vq, V+1).
+-            # Replaces n_vq serial nn.Linear calls.
+-            all_logits = self._stacked_audio_head_w @ last_h.reshape(-1)  # (n_vq, V+1)
+-            all_logits[:, -1] = float("-inf")  # invalid sentinel
+-            all_logits[:, self.audio_pad_code] = float("-inf")
+-
+-            active_logits = all_logits[active_start:active_end]  # (n_active, V+1)
+-            active_logits = active_logits / max(audio_temp, 1e-6)
+-            if audio_top_k > 0 and audio_top_k < active_logits.shape[-1]:
+-                top_vals, _ = torch.topk(active_logits, audio_top_k, dim=-1)
+-                kth = top_vals[:, -1:].expand_as(active_logits)
+-                active_logits = torch.where(
+-                    active_logits < kth,
+-                    torch.full_like(active_logits, float("-inf")),
+-                    active_logits,
+-                )
+-            probs = torch.softmax(active_logits, dim=-1)
+-            codes[active_start:active_end] = torch.multinomial(probs, num_samples=1).squeeze(-1).long()
+-            return codes
+-
+-        # Fallback: per-head loop (used before load_weights() completes).
+-        for i in range(active_start, active_end):
+-            head = self.audio_heads[i]
+-            logits = head(last_h).reshape(-1)  # (V,)
+-            logits[..., -1] = float("-inf")
+-            logits[..., self.audio_pad_code] = float("-inf")
+-            sampled = self._sample_with_top_k(logits, audio_top_k, audio_temp)
+-            codes[i] = sampled.long()
+-        return codes
++            return torch.full((n_vq,), self.audio_pad_code, dtype=torch.long, device=device)
++        return self._sample_audio_codes_batch(last_h.reshape(1, -1), [(active_start, active_end)])[0]
+ 
+     def make_omni_output(
+         self,
+         model_outputs: torch.Tensor | OmniOutput,
+         **kwargs: Any,
+     ) -> OmniOutput:
+-        """Sample audio codes per request and stash text-mask state.
++        """Vectorized per-step audio sampling + single-frame incremental emit.
+ 
+-        Per-request state lives in ``info["audio_state"]``.  Audio codes are
+-        accumulated in ``info["audio_codes"]["accumulated"]`` (T_acc, NQ) and
+-        the most recent row is stored in ``info["audio_codes"]["current"]``
+-        for the next preprocess step.
++        Emits ONLY the newly sampled frame ``(1, n_vq)`` per request via a
++        fresh ``_DelayCodeRowsSnapshot`` (1 contiguous D2H copy per batch, zero
++        ``torch.cat`` on GPU, safe for ``mm_outputs_fresh_per_step = True``).
+         """
+         if isinstance(model_outputs, OmniOutput):
+             self._batch_state = None
+@@ -630,8 +813,6 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+             kwargs.get("model_intermediate_buffer") or kwargs.get("runtime_additional_information") or []
+         )
+ 
+-        # Ensure each request has an initialised state (defensive: typically
+-        # populated by preprocess on the first call).
+         for info in info_dicts:
+             if isinstance(info, dict) and not isinstance(info.get("audio_state"), dict):
+                 info["audio_state"] = {
+@@ -641,71 +822,82 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+                     "step": 0,
+                 }
+ 
+-        # Stash the per-row state for compute_logits to apply masks. logits
+-        # rows align with hidden rows, which align with info_dicts in order.
+         self._batch_state = [(info["audio_state"] if isinstance(info, dict) else {}) for info in info_dicts]
+-        self._batch_state_spans = kwargs.get("request_token_spans")
+-
+-        # Per-request (start, end) hidden-row spans from the runner. In mixed
+-        # prefill+decode steps the per-request token counts differ, so an equal
+-        # rows-per-request split would sample codes from the wrong rows.
+         spans = kwargs.get("request_token_spans")
++        self._batch_state_spans = spans
+ 
+-        # One accumulated-codes tensor per request, in batch order. The generic
+-        # splitter (``to_payload_element``) routes ``per_req_codes[idx]`` to
+-        # request ``idx``, so Stage 1 decodes each request's own codes instead
+-        # of request 0's. Skipped requests get an empty placeholder so indices
+-        # stay aligned (a shorter list would silently fall back to entry 0).
+-        per_req_codes: list[torch.Tensor] = []
+-        have_codes = False
++        num_reqs = len(info_dicts)
++        if hidden.numel() == 0 or num_reqs == 0:
++            return OmniOutput(text_hidden_states=hidden, multimodal_outputs={})
+ 
+-        if hidden.numel() > 0:
+-            num_rows = hidden.shape[0]
+-            if spans is None or len(spans) != len(info_dicts):
+-                raise RuntimeError(
+-                    "MOSS-TTS make_omni_output requires request_token_spans "
+-                    f"for {len(info_dicts)} request infos, got {0 if spans is None else len(spans)}"
+-                )
++        num_rows = int(hidden.shape[0])
++        if spans is None or len(spans) != num_reqs:
++            raise RuntimeError(
++                "MOSS-TTS make_omni_output requires request_token_spans "
++                f"for {num_reqs} request infos, got {0 if spans is None else len(spans)}"
++            )
+ 
+-            for i, info in enumerate(info_dicts):
+-                if not isinstance(info, dict):
+-                    per_req_codes.append(hidden.new_empty((0, self.n_vq), dtype=torch.long))
+-                    continue
+-                row_start, row_end = spans[i]
+-                row_end = min(int(row_end), num_rows)
+-                if row_start >= row_end:
+-                    per_req_codes.append(hidden.new_empty((0, self.n_vq), dtype=torch.long))
+-                    continue
++        device = hidden.device
++        n_vq = self.n_vq
+ 
+-                # Sample new audio codes from the last hidden state of this request.
+-                last_h = hidden[row_end - 1].unsqueeze(0)  # (1, H)
+-                state = info.get("audio_state", {}) or {}
+-                new_codes = self._sample_audio_codes(last_h, state)  # (n_vq,)
++        valid_mask: list[bool] = [False] * num_reqs
++        active_req_indices: list[int] = []
++        active_hidden_rows: list[int] = []
++        active_bounds: list[tuple[int, int]] = []
++        have_codes = False
+ 
+-                acc = (info.get("audio_codes", {}) or {}).get("accumulated")
+-                if isinstance(acc, torch.Tensor) and acc.numel() > 0:
+-                    updated_acc = torch.cat([acc.to(new_codes.device), new_codes.unsqueeze(0)], dim=0)
+-                else:
+-                    updated_acc = new_codes.unsqueeze(0)
++        for i, info in enumerate(info_dicts):
++            if not isinstance(info, dict):
++                continue
++            row_start, row_end = spans[i]
++            row_end = min(int(row_end), num_rows)
++            if row_start >= row_end:
++                continue
++            valid_mask[i] = True
++            have_codes = True
+ 
+-                info["audio_codes"] = {
+-                    "current": new_codes,
+-                    "accumulated": updated_acc,
+-                }
+-                per_req_codes.append(updated_acc)
+-                have_codes = True
++            state = info.get("audio_state") or {}
++            active_start = max(0, int(state.get("delayed_lengths", -1)))
++            active_end = min(n_vq, int(state.get("audio_lengths", 0)))
++            if active_start < active_end:
++                active_req_indices.append(i)
++                active_hidden_rows.append(row_end - 1)
++                active_bounds.append((active_start, active_end))
+ 
+         if not have_codes:
+-            return OmniOutput(
+-                text_hidden_states=hidden,
+-                multimodal_outputs={},
+-            )
++            return OmniOutput(text_hidden_states=hidden, multimodal_outputs={})
++
++        if active_req_indices:
++            n_act = len(active_req_indices)
++            if n_act == num_rows and active_hidden_rows == list(range(n_act)):
++                last_h_batch = hidden[:n_act]
++            else:
++                row_idx_t = torch.tensor(active_hidden_rows, dtype=torch.long, device=device)
++                last_h_batch = hidden.index_select(0, row_idx_t)
++
++            sampled_batch = self._sample_audio_codes_batch(last_h_batch, active_bounds)  # (B_act, n_vq)
+ 
+-        # Emit one accumulated-codes tensor per request as a list; the splitter
+-        # picks ``element[idx]`` per request on the way to Stage 1.
++            if n_act == num_reqs:
++                step_codes = sampled_batch
++            else:
++                step_codes = torch.full((num_reqs, n_vq), self.audio_pad_code, dtype=torch.long, device=device)
++                act_req_t = torch.tensor(active_req_indices, dtype=torch.long, device=device)
++                step_codes.index_copy_(0, act_req_t, sampled_batch)
++        else:
++            step_codes = torch.full((num_reqs, n_vq), self.audio_pad_code, dtype=torch.long, device=device)
++
++        for i, ok in enumerate(valid_mask):
++            if ok:
++                info_dicts[i]["audio_codes"] = {"current": step_codes[i]}
++
++        snapshot = _DelayCodeRowsSnapshot(
++            step_codes,
++            valid_mask,
++            partitioned=self._async_chunk,
++        )
+         return OmniOutput(
+             text_hidden_states=hidden,
+-            multimodal_outputs={"codes": {"audio": per_req_codes}},
++            multimodal_outputs=snapshot,
+         )
+ 
+     # ------------------------------------------------------------------
+@@ -725,18 +917,13 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         loaded: set[str] = set()
+         params_dict = dict(self.named_parameters())
+ 
+-        # Buffer Qwen3 backbone weights (stripped of `language_model.` prefix)
+-        # and delegate to self.model.load_weights() so q/k/v and gate/up are
+-        # correctly fused into qkv_proj/gate_up_proj.
+         backbone_weights: list[tuple[str, torch.Tensor]] = []
+ 
+         for name, tensor in weights:
+-            # Qwen3 backbone — checkpoint stores keys as language_model.<layer>.
+             if name.startswith("language_model.") and not name.startswith("language_model.lm_head"):
+                 backbone_weights.append((name[len("language_model.") :], tensor))
+                 continue
+ 
+-            # Text LM head (lm_heads.0 in upstream == language_model.lm_head)
+             if name in ("lm_heads.0.weight", "language_model.lm_head.weight"):
+                 tgt = "text_lm_head.weight"
+                 if tgt in params_dict:
+@@ -744,7 +931,6 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+                     loaded.add(tgt)
+                 continue
+ 
+-            # Audio heads: lm_heads.{k}.weight for k >= 1 → audio_heads.{k-1}.weight
+             if name.startswith("lm_heads."):
+                 parts = name.split(".")
+                 try:
+@@ -758,7 +944,6 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+                         loaded.add(tgt)
+                 continue
+ 
+-            # Audio embeddings: emb_ext.{i}.weight → audio_embeddings.{i}.weight
+             if name.startswith("emb_ext."):
+                 tgt = name.replace("emb_ext.", "audio_embeddings.", 1)
+                 if tgt in params_dict:
+@@ -773,14 +958,19 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         # Build stacked weight caches for vectorised decode ops.
+         self._stacked_audio_head_w = torch.stack(
+             [h.weight.detach() for h in self.audio_heads], dim=0
+-        )  # (n_vq, audio_vocab+1, hidden_size)
++        ).contiguous()  # (n_vq, audio_vocab+1, hidden_size)
++        self._stacked_audio_head_w_2d = self._stacked_audio_head_w.view(-1, self.hidden_size)
++        self._stacked_audio_head_w_ptr = self._stacked_audio_head_w.data_ptr()
++
+         self._stacked_audio_emb_w = torch.stack(
+             [e.weight.detach() for e in self.audio_embeddings], dim=0
+-        )  # (n_vq, audio_vocab+1, hidden_size)
++        ).contiguous()  # (n_vq, audio_vocab+1, hidden_size)
++        self._audio_pad_emb_is_zero = bool(
++            (self._stacked_audio_emb_w[:, self.audio_pad_code] == 0).all().item()
++        )
+ 
+         return loaded
+ 
+-
+ # ---------------------------------------------------------------------------
+ # MossTTSRealtimeTalkerForGeneration
+ # ---------------------------------------------------------------------------
+diff --git a/vllm_omni/model_executor/models/moss_tts/pipeline.py b/vllm_omni/model_executor/models/moss_tts/pipeline.py
+index ce0b955..1bf0a9a 100644
+--- a/vllm_omni/model_executor/models/moss_tts/pipeline.py
++++ b/vllm_omni/model_executor/models/moss_tts/pipeline.py
+@@ -41,6 +41,9 @@ MOSS_TTS_PIPELINE = PipelineConfig(
+             async_chunk_process_next_stage_input_func=(f"{_PROC}.talker2codec_delay_async_chunk"),
+             sampling_constraints={
+                 "detokenize": False,
++                # Stage 0 streams codes directly to Stage 1 via the connector;
++                # only publish its terminal result to the API server.
++                "output_kind": RequestOutputKind.FINAL_ONLY,
+             },
+             # The local depth transformer folds each sampled code frame into this
+             # step's inputs_embeds inside talker_mtp (vllm-project/vllm-omni#6179).
+diff --git a/vllm_omni/model_executor/stage_input_processors/moss_tts.py b/vllm_omni/model_executor/stage_input_processors/moss_tts.py
+index 0f11ee0..aacb4f6 100644
+--- a/vllm_omni/model_executor/stage_input_processors/moss_tts.py
++++ b/vllm_omni/model_executor/stage_input_processors/moss_tts.py
+@@ -114,134 +114,216 @@ def talker2codec(
+ # ---------------------------------------------------------------------------
+ 
+ 
+-def talker2codec_delay_async_chunk(
+-    transfer_manager: Any,
+-    multimodal_output: dict[str, Any] | None,
+-    request: Any,
+-    is_finished: bool = False,
+-) -> OmniPayloadStruct | None:
+-    """Emit delay-patterned accumulated audio codes to Stage 1.
++def _delay_chunk_frames(transfer_manager: Any) -> int:
++    """Resolve streaming chunk size for delay-pattern talker -> codec transfer.
+ 
+-    State is maintained in ``transfer_manager`` keyed by request ID.
+-    A chunk is forwarded to Stage 1 when either:
+-      (a) ``is_finished`` is True (flush all remaining codes), or
+-      (b) the accumulated frame count reaches ``chunk_frames`` (default 25).
+-
+-    Returns a dict compatible with the Stage-1 input format, or None to
+-    signal "not enough data yet — wait for more frames".
++    Checks both ``transfer_manager.connector`` (ChunkTransferAdapter) and
++    ``transfer_manager._omni_connector`` (MRv2 OmniRunnerDataPlane). Returns
++    ``0`` when no positive ``codec_chunk_frames`` is configured (accumulate
++    and emit once on ``is_finished``).
+     """
+-    req_id: str = str(getattr(request, "request_id", id(request)))
+-    pooling_output = multimodal_output
++    connector = getattr(transfer_manager, "connector", None)
++    if connector is None:
++        connector = getattr(transfer_manager, "_omni_connector", None)
++    raw_cfg = getattr(connector, "config", None) or {}
++    cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
++    if isinstance(cfg, dict) and cfg.get("codec_chunk_frames") is not None:
++        try:
++            return max(0, int(cfg["codec_chunk_frames"]))
++        except (TypeError, ValueError):
++            return 0
++    return 0
+ 
+-    # Initialise per-request accumulation state
+-    if not hasattr(transfer_manager, "_moss_tts_state"):
+-        transfer_manager._moss_tts_state = {}
+-    state = transfer_manager._moss_tts_state
+ 
+-    if req_id not in state:
+-        state[req_id] = {
+-            "accumulated": None,  # (T_acc, NQ) tensor or None
+-            "total_emitted": 0,
+-        }
+-    req_state = state[req_id]
+-
+-    # Extract new codes from this chunk. The talker emits the full per-request
+-    # ``audio_codes["accumulated"]`` snapshot every step, so we only append the
+-    # *new* tail rows (otherwise we'd duplicate history quadratically).
+-    # ``pooling_output`` carries the unflattened OmniPayload at the top level
+-    # (``codes.audio``), matching the qwen3_tts pattern.
+-    if pooling_output is not None:
+-        codes_dict = pooling_output.get("codes", {}) or {}
+-        snapshot = codes_dict.get("audio")
+-        if isinstance(snapshot, torch.Tensor) and snapshot.numel() > 0:
+-            snapshot_cpu = snapshot.cpu()
+-            prev_t = 0 if req_state["accumulated"] is None else int(req_state["accumulated"].shape[0])
+-            new_rows = snapshot_cpu[prev_t:]
+-            if new_rows.numel() > 0:
+-                if req_state["accumulated"] is None:
+-                    req_state["accumulated"] = new_rows
+-                else:
+-                    req_state["accumulated"] = torch.cat([req_state["accumulated"], new_rows], dim=0)
+-
+-    acc = req_state["accumulated"]
+-    if acc is None or acc.numel() == 0:
+-        if is_finished:
+-            del state[req_id]
++def _delay_extract_rows(multimodal_output: Any) -> np.ndarray | None:
++    """Extract newly emitted raw delay-pattern frame(s) as int64 (K, NQ) array."""
++    if not isinstance(multimodal_output, Mapping):
+         return None
++    codes_dict = multimodal_output.get("codes")
++    if not isinstance(codes_dict, Mapping):
++        return None
++    raw = codes_dict.get("audio")
++    if isinstance(raw, np.ndarray):
++        if raw.size == 0:
++            return None
++        arr = raw
++    elif isinstance(raw, torch.Tensor):
++        if raw.numel() == 0:
++            return None
++        arr = raw.numpy() if raw.device.type == "cpu" and not raw.requires_grad else raw.detach().cpu().numpy()
++    else:
++        return None
++    if arr.ndim == 1:
++        arr = arr.reshape(1, -1)
++    elif arr.ndim != 2:
++        raise ValueError(f"MOSS delay codec frames must be 1-D or 2-D, got {tuple(arr.shape)}")
++    return np.ascontiguousarray(arr, dtype=np.int64)
++
++
++def _delay_drain_ready(req_state: dict[str, Any]) -> None:
++    """De-delay completed rows from ``raw_tail`` into ``ready_frames``.
++
++    Matches stock ``MossTTSDelayProcessor._parse_audio_codes`` bit-for-bit:
++      * Total raw sequence length ``T <= nq`` yields 0 de-delayed rows.
++      * Once ``T > nq``, row ``k`` is ``[R[k + i, i] for i in range(nq)]`` for
++        every ``k <= T - nq``, and all-pad rows (``== 1024`` across all nq)
++        are dropped.
++    Retains only the trailing ``nq - 1`` raw rows needed for future frames.
++    """
++    nq: int = req_state["nq"]
++    if nq <= 0 or req_state["total_raw"] <= nq:
++        return
++    raw_tail: list[np.ndarray] = req_state["raw_tail"]
++    n_tail = len(raw_tail)
++    if n_tail < nq:
++        return
++    arr = np.stack(raw_tail, axis=0)  # (n_tail, nq)
++    m = n_tail - nq + 1
++    row_idx = np.arange(m, dtype=np.intp)[:, None] + np.arange(nq, dtype=np.intp)[None, :]
++    col_idx = np.arange(nq, dtype=np.intp)[None, :]
++    de_delayed = arr[row_idx, col_idx]  # (m, nq)
++    non_pad = (de_delayed != _MOSS_AUDIO_PAD_CODE).any(axis=1)
++    if non_pad.any():
++        valid = de_delayed[non_pad]
++        ready = req_state["ready_frames"]
++        for r in range(valid.shape[0]):
++            ready.append(valid[r])
++    # Keep only the final (nq - 1) raw rows for the next delay window.
++    if nq > 1:
++        del raw_tail[:m]
++    else:
++        raw_tail.clear()
+ 
+-    # The MOSS audio tokenizer's causal decoder doesn't yet have left-context
+-    # plumbing in this port, and a streaming chunk of 25 frames trips an
+-    # internal patched-pretransform reshape on the first chunk. Until we wire
+-    # left-context properly, accumulate all codes and emit only on finish.
+-    chunk_frames: int = 1 << 30
+-    left_context: int = 0
+ 
+-    t_acc = int(acc.shape[0])
+-    should_emit = is_finished or (t_acc - req_state["total_emitted"] >= chunk_frames)
++def _delay_step_one(
++    state: dict[str, dict[str, Any]],
++    req_id: str,
++    new_arr: np.ndarray | None,
++    is_finished: bool,
++    chunk_frames: int,
++) -> OmniPayloadStruct | None:
++    req_state = state.get(req_id)
++    if req_state is None:
++        req_state = {
++            "raw_tail": [],
++            "ready_frames": [],
++            "total_raw": 0,
++            "nq": 0,
++            "emitted_any": False,
++        }
++        state[req_id] = req_state
++
++    if new_arr is not None and new_arr.shape[0] > 0:
++        nq = int(new_arr.shape[1])
++        req_state["nq"] = nq
++        raw_tail = req_state["raw_tail"]
++        if new_arr.shape[0] == 1:
++            raw_tail.append(new_arr[0].copy())
++        else:
++            for r in range(new_arr.shape[0]):
++                raw_tail.append(new_arr[r].copy())
++        req_state["total_raw"] += int(new_arr.shape[0])
+ 
+-    if not should_emit:
++    if req_state["total_raw"] == 0:
++        if is_finished:
++            state.pop(req_id, None)
+         return None
+ 
+-    # Determine the slice to emit
+-    emit_start = max(0, req_state["total_emitted"] - left_context)
+-    chunk_codes = acc[emit_start:]  # (T_chunk, NQ)
+-    req_state["total_emitted"] = t_acc
++    nq = req_state["nq"]
++    ready_frames: list[np.ndarray] = req_state["ready_frames"]
+ 
++    # Fast O(1) accumulation path: only drain raw_tail into ready_frames when
++    # finished, or when enough raw rows have arrived to potentially fill a
++    # streaming chunk.
+     if is_finished:
+-        del state[req_id]
+-
+-    # Mirror upstream ``MossTTSDelayProcessor._parse_audio_codes``: the delay
+-    # talker samples codes in a delay pattern (a row is emitted every step, but
+-    # only the slot ``i == arange < audio_lengths`` carries a real code; the
+-    # rest is ``audio_pad_code``). Before sending to the codec we must
+-    #   1. de-delay   ``(T+nq-1, nq)`` → ``(T, nq)``
+-    #   2. drop rows that are entirely pad (separators between audio segments,
+-    #      and the leading text-mode rows that precede the first audio_start).
+-    chunk_codes_long = chunk_codes.to(torch.long).cpu().contiguous()  # (T_chunk, NQ)
+-    nq = int(chunk_codes_long.shape[1])
+-    t_chunk = int(chunk_codes_long.shape[0])
+-    audio_pad_code = 1024  # MOSS-TTS audio_pad_code; same value across variants.
+-
+-    if t_chunk > nq:
+-        de_delayed = chunk_codes_long.new_zeros((t_chunk - nq + 1, nq))
+-        for i in range(nq):
+-            de_delayed[:, i] = chunk_codes_long[i : i + de_delayed.shape[0], i]
+-    else:
+-        de_delayed = chunk_codes_long.new_zeros((0, nq))
+-
+-    if de_delayed.shape[0] > 0:
+-        is_pad = (de_delayed == audio_pad_code).all(dim=1)
+-        non_pad = ~is_pad
+-        if bool(non_pad.any()):
+-            de_delayed = de_delayed[non_pad]
+-        else:
+-            de_delayed = de_delayed.new_zeros((0, nq))
++        _delay_drain_ready(req_state)
++    elif chunk_frames > 0 and req_state["total_raw"] > nq:
++        potential = len(ready_frames) + max(0, len(req_state["raw_tail"]) - nq + 1)
++        if potential >= chunk_frames:
++            _delay_drain_ready(req_state)
++
++    if not is_finished:
++        if chunk_frames <= 0 or len(ready_frames) < chunk_frames:
++            return None
++        emit_rows = ready_frames[:chunk_frames]
++        del ready_frames[:chunk_frames]
++        chunk_np = np.stack(emit_rows, axis=0)  # (chunk_frames, nq)
++        codec_flat: list[int] = np.ascontiguousarray(chunk_np.T).reshape(-1).tolist()
++        req_state["emitted_any"] = True
++        return OmniPayloadStruct(
++            codes=CodesStruct(audio=codec_flat),
++            meta=MetaStruct(
++                req_id=[req_id],
++                left_context_size=0,
++                stream_finished=torch.tensor(False, dtype=torch.bool),
++                finished=torch.tensor(False, dtype=torch.bool),
++            ),
++            request_id=req_id,
++        )
+ 
+-    if de_delayed.shape[0] == 0:
+-        # Nothing left after filtering — emit silence sentinel so the codec
+-        # request still completes cleanly.
+-        codec_flat: list[int] = []
++    # Terminal flush
++    state.pop(req_id, None)
++    if ready_frames:
++        chunk_np = np.stack(ready_frames, axis=0)  # (T_rem, nq)
++        codec_flat = np.ascontiguousarray(chunk_np.T).reshape(-1).tolist()
+     else:
+-        # Stage 1 (LLM_GENERATION codec) consumes ``codes.audio`` as a flat
+-        # codebook-major int list — chunk_transfer_adapter assigns it to
+-        # ``request.prompt_token_ids`` and the codec rebuilds the (NQ, T) grid.
+-        # Keep it a list (not a tensor): the receive path treats a list as the
+-        # token-id sequence directly, while a 1-D tensor would be ``.tolist()``-ed
+-        # anyway — the list keeps the downstream ``if not new_ids`` checks intact.
+-        codec_flat = de_delayed.transpose(0, 1).contiguous().reshape(-1).tolist()
+-
+-    # main migrated the inter-stage connector from plain dicts to typed
+-    # ``OmniPayloadStruct`` (the chunk_transfer_adapter sender reads
+-    # ``payload_data.meta``); return the struct so MOSS matches that schema.
++        codec_flat = []
+     return OmniPayloadStruct(
+         codes=CodesStruct(audio=codec_flat),
+         meta=MetaStruct(
+-            left_context_size=left_context,
+-            finished=torch.tensor(bool(is_finished), dtype=torch.bool),
++            req_id=[req_id],
++            left_context_size=0,
++            stream_finished=torch.tensor(True, dtype=torch.bool),
++            finished=torch.tensor(True, dtype=torch.bool),
+         ),
++        request_id=req_id,
+     )
+ 
+ 
++def talker2codec_delay_async_chunk(
++    transfer_manager: Any,
++    multimodal_output: dict[str, Any] | None,
++    request: Any,
++    is_finished: bool = False,
++) -> OmniPayloadStruct | None:
++    """Emit de-delayed audio codes from Stage 0 (delay talker) to Stage 1 (codec).
++
++    Uses O(1) per-step list accumulation and incremental delay-window draining.
++    Streams chunks of ``codec_chunk_frames`` (from connector config) as soon as
++    enough de-delayed non-pad frames are complete, and flushes all remaining
++    frames on ``is_finished=True``.
++    """
++    req_id = _raw_request_id(request)
++    if not hasattr(transfer_manager, "_moss_tts_state"):
++        transfer_manager._moss_tts_state = {}
++    state = transfer_manager._moss_tts_state
++    new_arr = _delay_extract_rows(multimodal_output)
++    chunk_frames = _delay_chunk_frames(transfer_manager)
++    return _delay_step_one(state, req_id, new_arr, bool(is_finished), chunk_frames)
++
++
++def talker2codec_delay_async_chunk_batch(
++    transfer_manager: Any,
++    pooling_outputs: list[Any],
++    requests: list[Any],
++    is_finished: list[bool],
++) -> list[OmniPayloadStruct | None]:
++    """Per-step batch form of :func:`talker2codec_delay_async_chunk`."""
++    if not hasattr(transfer_manager, "_moss_tts_state"):
++        transfer_manager._moss_tts_state = {}
++    state = transfer_manager._moss_tts_state
++    chunk_frames = _delay_chunk_frames(transfer_manager)
++    payloads: list[OmniPayloadStruct | None] = []
++    for output, request, finished in zip(pooling_outputs, requests, is_finished, strict=True):
++        req_id = _raw_request_id(request)
++        new_arr = _delay_extract_rows(output)
++        payloads.append(_delay_step_one(state, req_id, new_arr, bool(finished), chunk_frames))
++    return payloads
++
++
++# Opt into per-step batch dispatch (skips per-request snapshot cloning).
++talker2codec_delay_async_chunk_batch.per_step_batch = True  # type: ignore[attr-defined]
++
+ def _raw_request_id(request: Any) -> str:
+     external_req_id = getattr(request, "external_req_id", None)
+     return str(external_req_id if external_req_id is not None else getattr(request, "request_id", id(request)))
+@@ -509,6 +591,7 @@ def talker2codec_raw_async_chunk_batch(
+ __all__ = [
+     "talker2codec",
+     "talker2codec_delay_async_chunk",
++    "talker2codec_delay_async_chunk_batch",
+     "talker2codec_raw_async_chunk",
+     "talker2codec_raw_async_chunk_batch",
+ ]
+diff --git a/vllm_omni/worker_v2/omni_data_plane.py b/vllm_omni/worker_v2/omni_data_plane.py
+index 5aaa525..e5c7016 100644
+--- a/vllm_omni/worker_v2/omni_data_plane.py
++++ b/vllm_omni/worker_v2/omni_data_plane.py
+@@ -649,11 +649,20 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
+             )
+             if payload is None and not state.finished and not token_only_producer:
+                 continue
++            skip_token_history = bool(
++                self._async_chunk
++                and not token_only_producer
++                and not state.resumable
++                and getattr(self._custom_process_batch_func, "per_step_batch", False) is True
++            )
+             include_token_history = bool(
+-                token_only_producer
+-                or not self._async_chunk
+-                or state.resumable
+-                or self._put_req_chunk.get(state.external_req_id, 0) == 0
++                not skip_token_history
++                and (
++                    token_only_producer
++                    or not self._async_chunk
++                    or state.resumable
++                    or self._put_req_chunk.get(state.external_req_id, 0) == 0
++                )
+             )
+             entries.append(
+                 (

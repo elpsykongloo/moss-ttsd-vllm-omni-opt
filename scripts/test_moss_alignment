@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/project_env.sh"
+
+INPUT="data/BAAI--IndustryCorpus2--accommodation_catering_hotel/distilled_gemma4-31B-it.jsonl" # Distilled JSONL.
+OUTPUT="chunkwise_data/previews/chinese-5-assistant-voice-2026-12-16-234926" # Retained audio and diagnostics.
+REFERENCE_ROOT="data/tts-references" # Registered reference voices.
+SPEAKER_TWO_CN_REFERENCE_ID="${SPEAKER_TWO_CN_REFERENCE_ID:-speaker-two-cn}" # Fixed Chinese assistant voice.
+SPEAKER_TWO_EN_REFERENCE_ID="${SPEAKER_TWO_EN_REFERENCE_ID:-speaker-two-en}" # Fixed English assistant voice.
+LANGUAGES=("CN") # One or both supported values: CN EN.
+PER_LANGUAGE=5 # Positive sample count for each selected language.
+CONCURRENCY=10 # Integer in 1..256.
+TTS_URL="http://127.0.0.1:8091" # TTS service URL.
+ALIGN_URL="http://127.0.0.1:8092" # ForcedAlign service URL.
+MODEL="moss-ttsd" # Served model name.
+MAX_NEW_TOKENS=4096 # Positive TTS generation limit.
+TIMEOUT=1800 # Positive per-request timeout in seconds.
+TEMPERATURE=1.1 # Positive backbone sampling temperature, matching upstream defaults.
+TOP_P=0.9 # Nucleus probability in (0, 1].
+TOP_K=50 # Positive sampling candidate count.
+ATTEMPTS=5 # Positive total attempts, preserving failed audio for diagnosis.
+
+cd "$ROOT"
+if (($#)); then
+  printf 'Edit settings in %s. No arguments are accepted.\n' "$0" >&2
+  exit 2
+fi
+exec "$ROOT/.venv-moss/bin/python" -m src.moss_alignment_samples \
+  --input "$INPUT" --output "$OUTPUT" --reference-root "$REFERENCE_ROOT" \
+  --speaker-two-cn-reference-id "$SPEAKER_TWO_CN_REFERENCE_ID" \
+  --speaker-two-en-reference-id "$SPEAKER_TWO_EN_REFERENCE_ID" \
+  --languages "${LANGUAGES[@]}" \
+  --per-language "$PER_LANGUAGE" --concurrency "$CONCURRENCY" \
+  --tts-url "$TTS_URL" --align-url "$ALIGN_URL" --model "$MODEL" \
+  --max-new-tokens "$MAX_NEW_TOKENS" --timeout "$TIMEOUT" \
+  --temperature "$TEMPERATURE" --top-p "$TOP_P" --top-k "$TOP_K" --attempts "$ATTEMPTS"

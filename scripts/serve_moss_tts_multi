@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ulimit -n 65536 2>/dev/null || true
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/project_env.sh"
+# CUDA MPS named pipes / Unix sockets must reside on local /tmp, NOT CPFS FUSE!
+export TMPDIR="/tmp"
+
+MODEL="${MOSS_TTSD_MODEL:-$ROOT/checkpoints/OpenMOSS-Team/MOSS-TTSD-v1.0}"
+if [[ ! -f "$MODEL/model.safetensors.index.json" && -f "$ROOT/../checkpoints/OpenMOSS-Team/MOSS-TTSD-v1.0/model.safetensors.index.json" ]]; then
+  MODEL="$ROOT/../checkpoints/OpenMOSS-Team/MOSS-TTSD-v1.0"
+fi
+export MOSS_TTS_CODEC_PATH="${MOSS_TTS_CODEC_PATH:-$ROOT/checkpoints/OpenMOSS-Team/MOSS-Audio-Tokenizer}"
+if [[ ! -f "$MOSS_TTS_CODEC_PATH/model.safetensors.index.json" && -f "$ROOT/../checkpoints/OpenMOSS-Team/MOSS-Audio-Tokenizer/model.safetensors.index.json" ]]; then
+  export MOSS_TTS_CODEC_PATH="$ROOT/../checkpoints/OpenMOSS-Team/MOSS-Audio-Tokenizer"
+fi
+
+MOSS_GPUS="${MOSS_GPUS:-0,1,2,3,4,5,6,7}"
+MOSS_BASE_PORT="${MOSS_BASE_PORT:-8100}"
+MOSS_CONFIG_TEMPLATE="${MOSS_CONFIG_TEMPLATE:-$ROOT/configs/moss-ttsd-1gpu-opt.yaml}"
+MOSS_LOG_DIR="${MOSS_LOG_DIR:-/tmp/moss-ttsd-multi-${MOSS_BASE_PORT}}"
+MOSS_REF_SHARED_DIR="${MOSS_REF_SHARED_DIR:-/tmp/moss-ref-${MOSS_BASE_PORT}}"
+
+export CUDA_HOME="${MOSS_CUDA_HOME:-/usr/local/cuda}"
+export CUDA_PATH="$CUDA_HOME"
+export CUDACXX="$CUDA_HOME/bin/nvcc"
+export FLASHINFER_NVCC="$CUDACXX"
+export PATH="$CUDA_HOME/bin:$ROOT/.venv-moss/bin:$PATH"
+export VLLM_CACHE_ROOT="$ROOT/.cache/moss-tts/vllm"
+export FLASHINFER_WORKSPACE_BASE="$ROOT/.cache/moss-tts/flashinfer"
+export SPEAKER_SAMPLES_DIR="$ROOT/data/tts-references/registered"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+export VLLM_OMNI_MOSS_REF_CODES_SHARED_DIR="$MOSS_REF_SHARED_DIR"
+
+mkdir -p "$ROOT/.cache/moss-tts/runtime/OpenMOSS-Team" "$MOSS_LOG_DIR"
+rm -rf "$MOSS_REF_SHARED_DIR"
+mkdir -p "$MOSS_REF_SHARED_DIR"
+ln -sfn "$MOSS_TTS_CODEC_PATH" "$ROOT/.cache/moss-tts/runtime/OpenMOSS-Team/MOSS-Audio-Tokenizer"
+
+IFS=',' read -r -a GPU_ARR <<< "$MOSS_GPUS"
+PIDS=()
+PORTS=()
+
+cleanup() {
+  for pid in "${PIDS[@]:-}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${PIDS[@]:-}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT INT TERM
+
+for idx in "${!GPU_ARR[@]}"; do
+  gpu="${GPU_ARR[$idx]// /}"
+  port=$((MOSS_BASE_PORT + idx))
+  PORTS+=("$port")
+  cfg="$MOSS_LOG_DIR/gpu${gpu}_p${port}.yaml"
+  sed "s/devices: \"0\"/devices: \"${gpu}\"/g" "$MOSS_CONFIG_TEMPLATE" > "$cfg"
+  (
+    cd "$ROOT/.cache/moss-tts/runtime"
+    export VLLM_RPC_BASE_PATH="@moss-ttsd-g${gpu}-p${port}"
+    exec "$ROOT/.venv-moss/bin/python" -m vllm.entrypoints.cli.main serve \
+      "$MODEL" --served-model-name moss-ttsd --omni --port "$port" \
+      --deploy-config "$cfg" \
+      --allowed-local-media-path "$ROOT/data/tts-references" \
+      --stage-init-timeout 600 --init-timeout 900 "$@"
+  ) > "$MOSS_LOG_DIR/gpu${gpu}_p${port}.log" 2>&1 &
+  PIDS+=($!)
+done
+
+URLS=""
+for p in "${PORTS[@]}"; do
+  URLS="${URLS:+${URLS},}http://127.0.0.1:${p}"
+done
+printf 'Launched %d MOSS-TTSD instances (GPUs=%s): %s (logs=%s)\n' "${#PIDS[@]}" "$MOSS_GPUS" "$URLS" "$MOSS_LOG_DIR"
+wait

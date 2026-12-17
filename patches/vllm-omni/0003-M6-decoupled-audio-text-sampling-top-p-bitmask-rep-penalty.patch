@@ -1,0 +1,1275 @@
+From a02866e8338041ee3c9658dbe1f892ffddea27fd Mon Sep 17 00:00:00 2001
+From: elpsykongloo <yxchen5522@mails.jlu.edu.cn>
+Date: Thu, 17 Dec 2026 05:13:31 +0000
+Subject: [PATCH 3/4] M6: Decoupled audio/text sampling (top_p, per-request
+ bitmask rep_penalty, YAML/extra_params/env overrides)
+
+---
+ .../openai/tts_adapters/moss_tts.py           |  73 +++-
+ .../models/moss_tts/delay_model_state.py      | 282 ++++++++++++----
+ .../models/moss_tts/delay_state_kernels.py    | 311 +++++++++++++++++-
+ .../moss_tts/modeling_moss_tts_talker.py      | 200 +++++++++--
+ 4 files changed, 750 insertions(+), 116 deletions(-)
+
+diff --git a/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py b/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
+index 860d352..b7d4227 100644
+--- a/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
++++ b/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
+@@ -698,7 +698,78 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+         prompt: dict | None = None,
+         request_id: str | None = None,
+     ) -> list:
+-        return apply_max_new_tokens(sampling_params_list, request)
++        sampling_params_list = apply_max_new_tokens(sampling_params_list, request)
++        if not sampling_params_list:
++            return sampling_params_list
++
++        import copy
++
++        sp0 = sampling_params_list[0]
++        extra_args = dict(getattr(sp0, "extra_args", None) or {})
++        req_extra = request.extra_params if isinstance(getattr(request, "extra_params", None), dict) else {}
++
++        # Optional explicit Stage-0 text control head overrides (text_temperature/text_top_p/text_top_k).
++        text_overrides: dict[str, Any] = {}
++        for src_key, dst_attr, caster in (
++            ("text_temperature", "temperature", float),
++            ("text_top_p", "top_p", float),
++            ("text_top_k", "top_k", int),
++        ):
++            val = req_extra.get(src_key)
++            if val is None:
++                val = extra_args.get(src_key)
++            if val is not None:
++                text_overrides[dst_attr] = caster(val)
++
++        # Decoupled audio head sampling overrides (precedence: request.extra_params >
++        # YAML default_sampling_params.extra_args > MOSS_AUDIO_* env; omitted => untouched).
++        audio_overrides: dict[str, Any] = {}
++        for key, env_key, caster in (
++            ("audio_temperature", "MOSS_AUDIO_TEMPERATURE", float),
++            ("audio_top_p", "MOSS_AUDIO_TOP_P", float),
++            ("audio_top_k", "MOSS_AUDIO_TOP_K", int),
++            ("audio_repetition_penalty", "MOSS_AUDIO_REPETITION_PENALTY", float),
++            ("audio_repetition_penalty_window", "MOSS_AUDIO_REPETITION_PENALTY_WINDOW", int),
++        ):
++            raw = req_extra.get(key)
++            if raw is None:
++                raw = extra_args.get(key)
++            if raw is None:
++                env_val = os.getenv(env_key, "").strip()
++                if env_val:
++                    raw = env_val
++            if raw is not None:
++                audio_overrides[key] = caster(raw)
++
++        if "audio_temperature" in audio_overrides and audio_overrides["audio_temperature"] < 0.0:
++            raise ValueError(f"audio_temperature must be >= 0.0, got {audio_overrides['audio_temperature']}")
++        if "audio_top_p" in audio_overrides and not (0.0 < audio_overrides["audio_top_p"] <= 1.0):
++            raise ValueError(f"audio_top_p must be in (0.0, 1.0], got {audio_overrides['audio_top_p']}")
++        if "audio_repetition_penalty" in audio_overrides and audio_overrides["audio_repetition_penalty"] <= 0.0:
++            raise ValueError(
++                f"audio_repetition_penalty must be > 0.0, got {audio_overrides['audio_repetition_penalty']}"
++            )
++        if "audio_repetition_penalty_window" in audio_overrides and audio_overrides["audio_repetition_penalty_window"] < 0:
++            raise ValueError(
++                f"audio_repetition_penalty_window must be >= 0, got {audio_overrides['audio_repetition_penalty_window']}"
++            )
++
++        if text_overrides or audio_overrides:
++            sampling_params_list = copy.deepcopy(sampling_params_list)
++            sp0 = sampling_params_list[0]
++            for attr, val in text_overrides.items():
++                setattr(sp0, attr, val)
++            if audio_overrides:
++                if sp0.extra_args is None:
++                    sp0.extra_args = {}
++                sp0.extra_args.update(audio_overrides)
++                if isinstance(prompt, dict):
++                    add_info = prompt.get("additional_information")
++                    if isinstance(add_info, dict):
++                        for k, v in audio_overrides.items():
++                            add_info[k] = [v]
++
++        return sampling_params_list
+ 
+ 
+ @register_tts_adapter
+diff --git a/vllm_omni/model_executor/models/moss_tts/delay_model_state.py b/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+index 242d800..e8c4144 100644
+--- a/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
++++ b/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+@@ -5,13 +5,17 @@
+ Design invariants:
+ - Persistent GPU slot tensors ``[max_num_seqs]`` hold the 5 integer delay state
+   scalars (``audio_lengths``, ``delayed_lengths``, ``is_audio``, ``step``,
+-  ``max_new_frames``) and ``current_codes [max_num_seqs, n_vq]``.
++  ``max_new_frames``), ``current_codes [max_num_seqs, n_vq]``, per-slot audio
++  sampling parameters (``audio_temp``, ``audio_top_p``, ``audio_top_k``,
++  ``audio_rep_penalty``), and strictly per-request, per-head repetition-penalty
++  bitmask ``_audio_seen_mask [max_num_seqs, n_vq, 32]`` (2 KB/req, zero
++  cross-request leakage, reset on admission/removal/re-prefill).
+ - Decode steps perform ZERO CPU-GPU syncs: UVA index pools feed fused Triton
+   kernels for state advancement, combined text+audio embedding directly into
+   the static CUDA-graph ``inputs_embeds`` buffer, GPU-masked batched audio head
+   sampling, and GPU-driven text logit masking.
+ - On verified all-audio decode steps (tracked via a non-blocking 4-slot pinned
+-  ring buffer with a >=4-step transition safety margin and per-slot generation
++  ring buffer with a >=7-step transition safety margin and per-slot generation
+   counters), ``sample_determined_tokens`` bypasses the 1.275 GB 155K
+   ``text_lm_head`` GEMM and full-vocab sort/Gumbel sampler with an exact
+   2-token + forced-token Triton kernel using vLLM's exact Murmur3 Gumbel math.
+@@ -19,6 +23,7 @@ Design invariants:
+ 
+ from __future__ import annotations
+ 
++from collections import deque
+ from typing import Any
+ 
+ import numpy as np
+@@ -41,6 +46,7 @@ from vllm_omni.worker_v2.warmup import is_warmup_request
+ 
+ from .delay_state_kernels import (
+     advance_delay_state,
++    encode_seen_mask,
+     fused_decode_embed,
+     reset_delay_slots,
+     sample_audio_head_topk,
+@@ -76,6 +82,17 @@ class MossDelayModelState(OmniModelState):
+         self._device = device
+         self._partitioned_rows = bool(getattr(getattr(vllm_config, "model_config", None), "async_chunk", False))
+ 
++        from .modeling_moss_tts_talker import (
++            DEFAULT_AUDIO_REPETITION_PENALTY,
++            DEFAULT_AUDIO_TEMPERATURE,
++            DEFAULT_AUDIO_TOP_K,
++            DEFAULT_AUDIO_TOP_P,
++        )
++
++        n_vq = int(model.n_vq)
++        audio_vocab = int(model.audio_vocab_size)
++        mask_words = (audio_vocab + 31) // 32
++
+         # Persistent GPU slot tensors
+         self._audio_lengths = torch.zeros(capacity, dtype=torch.int32, device=device)
+         self._delayed_lengths = torch.full((capacity,), -1, dtype=torch.int32, device=device)
+@@ -83,15 +100,28 @@ class MossDelayModelState(OmniModelState):
+         self._step = torch.zeros(capacity, dtype=torch.int32, device=device)
+         self._max_new_frames = torch.full((capacity,), -1, dtype=torch.int32, device=device)
+         self._current_codes = torch.full(
+-            (capacity, int(model.n_vq)),
++            (capacity, n_vq),
+             int(model.audio_pad_code),
+             dtype=torch.long,
+             device=device,
+         )
+-        self._q_arange = torch.arange(int(model.n_vq), dtype=torch.int32, device=device)
++        self._q_arange = torch.arange(n_vq, dtype=torch.int32, device=device)
++
++        # Per-slot decoupled audio sampling parameters & per-request bitmask (2 KB/req)
++        self._audio_temp = torch.full((capacity,), DEFAULT_AUDIO_TEMPERATURE, dtype=torch.float32, device=device)
++        self._audio_top_p = torch.full((capacity,), DEFAULT_AUDIO_TOP_P, dtype=torch.float32, device=device)
++        self._audio_top_k = torch.full((capacity,), DEFAULT_AUDIO_TOP_K, dtype=torch.int32, device=device)
++        self._audio_rep_penalty = torch.full(
++            (capacity,), DEFAULT_AUDIO_REPETITION_PENALTY, dtype=torch.float32, device=device
++        )
++        self._audio_seen_mask = torch.zeros((capacity, n_vq, mask_words), dtype=torch.int32, device=device)
+ 
+         # CPU-side slot lifecycle tracking (zero GPU syncs)
+         self._slot_initialized_host = [False] * capacity
++        self._slot_seen_seeded_host = [False] * capacity
++        self._audio_rep_penalty_host = [DEFAULT_AUDIO_REPETITION_PENALTY] * capacity
++        self._audio_rep_window_host = [0] * capacity
++        self._window_rings: dict[int, list[deque[int]]] = {}
+         self._safe_audio_host = [False] * capacity
+         self._slot_gen = [0] * capacity
+         self._pending_resets: list[int] = []
+@@ -103,7 +133,6 @@ class MossDelayModelState(OmniModelState):
+             self._uva = _DelayUvaIndexPools(capacity, depth)
+ 
+         # Non-blocking 4-slot pinned host ring buffer for safe-audio status.
+-        # Each entry: [host_uint8_tensor, cuda_event_or_None, gen_snapshot_or_None]
+         self._safe_ring_size = 4
+         self._safe_ring: list[list[Any]] = [
+             [
+@@ -169,6 +198,8 @@ class MossDelayModelState(OmniModelState):
+             dev = self._device
+             h_dim = int(self.model.hidden_size)
+             n_vq = int(self.model.n_vq)
++            audio_vocab = int(self.model.audio_vocab_size)
++            mask_words = (audio_vocab + 31) // 32
+             dtype = self.dtype
+             dummy_slots = torch.zeros((1,), dtype=torch.int64, device=dev)
+             dummy_pair = torch.zeros((1, 2), dtype=torch.int64, device=dev)
+@@ -177,10 +208,19 @@ class MossDelayModelState(OmniModelState):
+             dummy_i32 = torch.zeros((1,), dtype=torch.int32, device=dev)
+             dummy_u8 = torch.zeros((1,), dtype=torch.uint8, device=dev)
+             dummy_codes = torch.full((1, n_vq), int(self.model.audio_pad_code), dtype=torch.long, device=dev)
++            dummy_seen = torch.zeros((1, n_vq, mask_words), dtype=torch.int32, device=dev)
+             dummy_emb = torch.zeros((1, h_dim), dtype=dtype, device=dev)
+ 
+             reset_delay_slots(
+-                dummy_slots, dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_codes, int(self.model.audio_pad_code)
++                dummy_slots,
++                dummy_i32,
++                dummy_i32,
++                dummy_i32,
++                dummy_i32,
++                dummy_i32,
++                dummy_codes,
++                int(self.model.audio_pad_code),
++                seen_mask=dummy_seen,
+             )
+             for dummy_ids in (dummy_ids_i32, dummy_ids_i64):
+                 advance_delay_state(
+@@ -215,11 +255,24 @@ class MossDelayModelState(OmniModelState):
+                     from .audio_embed_kernel import audio_embed
+ 
+                     audio_embed(dummy_codes, stacked_emb, int(self.model.audio_pad_code))
+-            if int(self.model.audio_vocab_size) == 1024 and int(self.model.audio_pad_code) == 1024:
++            if audio_vocab == 1024 and int(self.model.audio_pad_code) == 1024:
+                 dummy_al = torch.zeros((1, n_vq, 1025), dtype=dtype, device=dev)
++                dummy_t = torch.full((1,), 1.7, dtype=torch.float32, device=dev)
++                dummy_p = torch.full((1,), 1.0, dtype=torch.float32, device=dev)
++                dummy_k = torch.full((1,), 25, dtype=torch.int32, device=dev)
++                dummy_rp = torch.full((1,), 1.0, dtype=torch.float32, device=dev)
++                # Warm up both HAS_SEEN_MASK=False and HAS_SEEN_MASK=True variants.
++                sample_audio_head_topk(
++                    dummy_al, dummy_slots, dummy_i32, dummy_i32,
++                    audio_vocab_size=1024, pad_code=1024,
++                    temperatures=dummy_t, top_ps=dummy_p, top_ks=dummy_k, rep_penalties=dummy_rp,
++                    seen_mask=None, update_seen_mask=False,
++                )
+                 sample_audio_head_topk(
+                     dummy_al, dummy_slots, dummy_i32, dummy_i32,
+                     audio_vocab_size=1024, pad_code=1024,
++                    temperatures=dummy_t, top_ps=dummy_p, top_ks=dummy_k, rep_penalties=dummy_rp,
++                    seen_mask=dummy_seen, update_seen_mask=True,
+                 )
+             lm_w = getattr(getattr(self.model, "text_lm_head", None), "weight", None)
+             if isinstance(lm_w, torch.Tensor) and lm_w.ndim == 2:
+@@ -274,11 +327,99 @@ class MossDelayModelState(OmniModelState):
+         except Exception:
+             logger.debug("MOSS Delay kernel warmup skipped", exc_info=True)
+ 
++    def _write_slot_audio_sampling_params(
++        self,
++        slot: int,
++        audio_temp: float,
++        audio_top_p: float,
++        audio_top_k: int,
++        audio_rep_penalty: float,
++        audio_rep_window: int,
++    ) -> None:
++        f_vals = _metadata_to_device(
++            np.array([audio_temp, audio_top_p, audio_rep_penalty], dtype=np.float32),
++            self._device,
++        )
++        i_vals = _metadata_to_device(np.array([audio_top_k], dtype=np.int32), self._device)
++        self._audio_temp[slot] = f_vals[0]
++        self._audio_top_p[slot] = f_vals[1]
++        self._audio_rep_penalty[slot] = f_vals[2]
++        self._audio_top_k[slot] = i_vals[0]
++        self._audio_rep_penalty_host[slot] = float(audio_rep_penalty)
++        self._audio_rep_window_host[slot] = int(audio_rep_window)
++
++    def _seed_slot_seen_mask_from_ref(self, slot: int, ref_codes: Any, prompt_len: int | None) -> None:
++        """Seed per-request, per-head bitmask from reference codes (matching HF generation_ids)."""
++        n_vq = int(self.model.n_vq)
++        audio_vocab = int(self.model.audio_vocab_size)
++        window = self._audio_rep_window_host[slot]
++        codes = ref_codes if isinstance(ref_codes, torch.Tensor) and ref_codes.numel() > 0 else None
++        if codes is not None:
++            if codes.dim() == 1 and codes.numel() % n_vq == 0:
++                codes = codes.view(-1, n_vq)
++            if codes.dim() == 2 and prompt_len is not None and prompt_len > 0:
++                codes = codes[:prompt_len]
++        mask_cpu = encode_seen_mask(codes, n_vq, audio_vocab, window=window)
++        self._audio_seen_mask[slot].copy_(mask_cpu.to(device=self._device, non_blocking=(self._device.type == "cuda")))
++
++        if window > 0:
++            rings: list[deque[int]] = [deque(maxlen=window) for _ in range(n_vq)]
++            if codes is not None and codes.dim() == 2:
++                toks = codes.detach().to("cpu", dtype=torch.long)[:, :n_vq]
++                for q in range(n_vq):
++                    col = toks[:, q]
++                    valid = col[(col >= 0) & (col < audio_vocab)]
++                    if valid.numel() > window:
++                        valid = valid[-window:]
++                    rings[q].extend(int(v) for v in valid.tolist())
++            self._window_rings[slot] = rings
++        else:
++            self._window_rings.pop(slot, None)
++
++    def _update_windowed_seen_masks(self, step_codes: torch.Tensor, slots_np: np.ndarray, valid_mask: list[bool]) -> None:
++        """Update sliding-window history rings & bitmasks for slots with window > 0."""
++        n_vq = int(self.model.n_vq)
++        audio_vocab = int(self.model.audio_vocab_size)
++        words = (audio_vocab + 31) // 32
++        codes_cpu = step_codes.detach().to("cpu", dtype=torch.long)
++        for row, ok in enumerate(valid_mask):
++            if not ok:
++                continue
++            slot = int(slots_np[row])
++            win = self._audio_rep_window_host[slot]
++            if win <= 0 or self._audio_rep_penalty_host[slot] == 1.0:
++                continue
++            rings = self._window_rings.get(slot)
++            if rings is None:
++                rings = [deque(maxlen=win) for _ in range(n_vq)]
++                self._window_rings[slot] = rings
++            arr = np.zeros((n_vq, words), dtype=np.uint32)
++            for q in range(n_vq):
++                tok = int(codes_cpu[row, q].item())
++                if 0 <= tok < audio_vocab:
++                    rings[q].append(tok)
++                for v in rings[q]:
++                    arr[q, v >> 5] |= np.uint32(1) << np.uint32(v & 31)
++            mask_cpu = torch.from_numpy(arr.view(np.int32))
++            self._audio_seen_mask[slot].copy_(
++                mask_cpu.to(device=self._device, non_blocking=(self._device.type == "cuda"))
++            )
++
+     def add_request(self, req_index: int, new_req_data: Any) -> None:
+         super().add_request(req_index, new_req_data)
+         self._slot_initialized_host[req_index] = False
++        self._slot_seen_seeded_host[req_index] = False
+         self._safe_audio_host[req_index] = False
+         self._slot_gen[req_index] += 1
++        self._window_rings.pop(req_index, None)
++
++        from .modeling_moss_tts_talker import resolve_audio_sampling_params
++
++        buf = self.intermediate_buffer.buffers[req_index] or {}
++        sp = getattr(new_req_data, "sampling_params", None)
++        a_temp, a_top_p, a_top_k, a_rp, a_win = resolve_audio_sampling_params(buf, sp)
++        self._write_slot_audio_sampling_params(req_index, a_temp, a_top_p, a_top_k, a_rp, a_win)
++
+         if self._uva is not None:
+             self._pending_resets.append(req_index)
+             return
+@@ -288,12 +429,18 @@ class MossDelayModelState(OmniModelState):
+         self._step[req_index] = 0
+         self._max_new_frames[req_index] = -1
+         self._current_codes[req_index].fill_(int(self.model.audio_pad_code))
++        self._audio_seen_mask[req_index].zero_()
+ 
+     def remove_request(self, req_index_or_id: Any) -> None:
+-        if isinstance(req_index_or_id, int) and 0 <= req_index_or_id < self._capacity:
+-            self._slot_initialized_host[req_index_or_id] = False
+-            self._safe_audio_host[req_index_or_id] = False
+-            self._slot_gen[req_index_or_id] += 1
++        idx = self._resolve_req_index(req_index_or_id)
++        if idx is not None and 0 <= idx < self._capacity:
++            self._slot_initialized_host[idx] = False
++            self._slot_seen_seeded_host[idx] = False
++            self._safe_audio_host[idx] = False
++            self._audio_rep_penalty_host[idx] = 1.0
++            self._audio_rep_window_host[idx] = 0
++            self._window_rings.pop(idx, None)
++            self._slot_gen[idx] += 1
+         super().remove_request(req_index_or_id)
+ 
+     def _flush_pending_resets(self) -> None:
+@@ -314,12 +461,11 @@ class MossDelayModelState(OmniModelState):
+             self._max_new_frames,
+             self._current_codes,
+             int(self.model.audio_pad_code),
++            seen_mask=self._audio_seen_mask,
+         )
+ 
+     def _poll_safe_audio_ring(self) -> None:
+         """Non-blocking poll of async D2H safe-audio snapshots (0 CUDA syncs)."""
+-        # Drain in submission order (oldest completed -> newest completed) so
+-        # newer snapshots cleanly supersede older ones.
+         ring_sz = self._safe_ring_size
+         start = self._safe_ring_cursor
+         for off in range(ring_sz):
+@@ -342,9 +488,6 @@ class MossDelayModelState(OmniModelState):
+         """Schedule a tiny non-blocking D2H of per-slot safe-audio flags."""
+         if not active_slots:
+             return
+-        # Safe margin: `is_audio == 1` and `delayed_lengths < n_vq - 6` guarantees
+-        # >= 7 steps before the slot can possibly leave audio mode (text_rows),
+-        # far exceeding the 1-step async_scheduling pipeline depth.
+         safe_margin = max(0, int(self.model.n_vq) - 6)
+         safe_gpu = ((self._is_audio != 0) & (self._delayed_lengths < safe_margin)).to(torch.uint8)
+ 
+@@ -352,7 +495,6 @@ class MossDelayModelState(OmniModelState):
+         entry = self._safe_ring[idx]
+         ev = entry[1]
+         if ev is not None and entry[2] is not None and not ev.query():
+-            # Ring slot still in flight; skip enqueueing this step rather than blocking.
+             return
+         self._safe_ring_cursor = (idx + 1) % self._safe_ring_size
+         if self._device.type == "cuda":
+@@ -486,8 +628,6 @@ class MossDelayModelState(OmniModelState):
+         )
+ 
+         if can_fuse_decode_text:
+-            # Pure decode fast path: 0 syncs, 0 embed_tokens alloc, 1 fused kernel
+-            # writing directly into static CUDA-graph inputs_embeds!
+             if embeds is None:
+                 embeds = torch.empty((num_tokens, int(self.model.hidden_size)), dtype=self.dtype, device=self._device)
+                 model_inputs["inputs_embeds"] = embeds
+@@ -517,7 +657,6 @@ class MossDelayModelState(OmniModelState):
+                 skip_pad=bool(getattr(self.model, "_audio_pad_emb_is_zero", False)),
+             )
+         else:
+-            # General path (mixed prefill+decode, warmup, or TP>1)
+             if embeds is None:
+                 embeds = self.model.embed_input_ids(input_ids[:num_tokens])
+                 model_inputs["inputs_embeds"] = embeds
+@@ -562,6 +701,12 @@ class MossDelayModelState(OmniModelState):
+                     embeds.index_copy_(0, offs_t, embeds.index_select(0, offs_t) + audio_emb)
+ 
+             for _row, slot, start, count, is_prefill, prompt_len, computed, buf in prefill_rows:
++                # Reset per-slot seen mask on fresh start or preemption re-prefill.
++                if computed == 0 or not self._slot_initialized_host[slot]:
++                    self._slot_seen_seeded_host[slot] = False
++                    self._window_rings.pop(slot, None)
++                    self._audio_seen_mask[slot].zero_()
++
+                 info = dict(buf)
+                 info["_omni_is_prefill"] = is_prefill
+                 if prompt_len is not None:
+@@ -586,6 +731,12 @@ class MossDelayModelState(OmniModelState):
+                         device=self._device,
+                     )
+                 self._write_prefill_slot_state(slot, audio_state, cur_codes)
++                # Seed repetition-penalty bitmask once from prompt reference audio codes
++                # (covers prefix-cache hits where computed > 0 too!).
++                if self._audio_rep_penalty_host[slot] != 1.0 and not self._slot_seen_seeded_host[slot]:
++                    ref_codes = (buf.get("codes") or {}).get("ref")
++                    self._seed_slot_seen_mask_from_ref(slot, ref_codes, prompt_len)
++                    self._slot_seen_seeded_host[slot] = True
+                 self._slot_initialized_host[slot] = True
+ 
+         self._step_valid_mask = valid_mask
+@@ -600,23 +751,27 @@ class MossDelayModelState(OmniModelState):
+             and all(self._safe_audio_host[int(idx_mapping_np[r])] for r in range(num_reqs))
+         )
+         self._step_last_h = None
+-        # Clear legacy CPU batch_state so compute_logits uses GPU slot state.
+         self.model._batch_state = None
+         self.model._batch_state_spans = None
+ 
+-    def _sample_audio_codes_gpu(self, last_h: torch.Tensor, slots_gpu: torch.Tensor) -> torch.Tensor:
+-        """Batched GPU audio head sampling with zero CPU-GPU syncs.
+-
+-        Preserves exact ``audio_temp=1.7``, ``audio_top_k=25``, tie-inclusive
+-        top-k masking, and GPU-driven ``[active_start, active_end)`` semantics.
++    def _sample_audio_codes_gpu(
++        self,
++        last_h: torch.Tensor,
++        slots_gpu: torch.Tensor,
++        slots_np: np.ndarray,
++        valid_mask: list[bool],
++    ) -> torch.Tensor:
++        """Batched decoupled audio-head sampling with zero CPU-GPU syncs.
++
++        Supports per-slot ``audio_temperature``, ``audio_top_p``, ``audio_top_k``,
++        and strictly per-request, per-head ``audio_repetition_penalty`` (bitmask).
+         """
+         model = self.model
+         num_reqs = int(last_h.shape[0])
+         n_vq = int(model.n_vq)
+-        vocab_p1 = int(model.audio_vocab_size) + 1
++        audio_vocab = int(model.audio_vocab_size)
++        vocab_p1 = audio_vocab + 1
+         pad_code = int(model.audio_pad_code)
+-        audio_top_k = 25
+-        audio_temp = 1.7
+ 
+         w_2d = model._get_stacked_audio_head_w_2d()
+         if w_2d is not None:
+@@ -624,38 +779,32 @@ class MossDelayModelState(OmniModelState):
+         else:
+             all_logits = torch.stack([head(last_h) for head in model.audio_heads], dim=1)
+ 
+-        if all_logits.is_cuda and int(model.audio_vocab_size) == 1024 and pad_code == 1024 and vocab_p1 == 1025:
+-            return sample_audio_head_topk(
+-                all_logits,
+-                slots_gpu,
+-                self._audio_lengths,
+-                self._delayed_lengths,
+-                audio_vocab_size=1024,
+-                pad_code=pad_code,
+-                top_k=audio_top_k,
+-                temperature=audio_temp,
+-            )
++        any_rp = any(
++            ok and self._audio_rep_penalty_host[int(slots_np[r])] != 1.0
++            for r, ok in enumerate(valid_mask)
++        )
++        any_window = any_rp and any(
++            ok and self._audio_rep_window_host[int(slots_np[r])] > 0
++            for r, ok in enumerate(valid_mask)
++        )
+ 
+-        all_logits[:, :, -1] = float("-inf")
+-        all_logits[:, :, pad_code] = float("-inf")
+-
+-        flat_logits = all_logits.reshape(num_reqs * n_vq, vocab_p1)
+-        flat_logits = flat_logits / max(audio_temp, 1e-6)
+-        if audio_top_k > 0 and audio_top_k < vocab_p1:
+-            top_vals, _ = torch.topk(flat_logits, audio_top_k, dim=-1)
+-            kth = top_vals[:, -1:]
+-            flat_logits = flat_logits.masked_fill(flat_logits < kth, float("-inf"))
+-        probs = torch.softmax(flat_logits, dim=-1)
+-        sampled = torch.multinomial(probs, num_samples=1).reshape(num_reqs, n_vq).long()
+-
+-        # GPU-resident active head bounds: active_start = max(0, dl), active_end = min(n_vq, al)
+-        al = self._audio_lengths.index_select(0, slots_gpu)
+-        dl = self._delayed_lengths.index_select(0, slots_gpu)
+-        active_start = dl.clamp_min(0)[:, None]
+-        active_end = al.clamp_max(n_vq)[:, None]
+-        q = self._q_arange[None, :]
+-        head_active = (q >= active_start) & (q < active_end)
+-        return torch.where(head_active, sampled, pad_code)
++        codes = sample_audio_head_topk(
++            all_logits,
++            slots_gpu,
++            self._audio_lengths,
++            self._delayed_lengths,
++            audio_vocab_size=audio_vocab,
++            pad_code=pad_code,
++            temperatures=self._audio_temp,
++            top_ps=self._audio_top_p,
++            top_ks=self._audio_top_k,
++            rep_penalties=self._audio_rep_penalty,
++            seen_mask=self._audio_seen_mask if any_rp else None,
++            update_seen_mask=(any_rp and not any_window),
++        )
++        if any_window:
++            self._update_windowed_seen_masks(codes, slots_np, valid_mask)
++        return codes
+ 
+     def postprocess_model_output(self, model_output, input_batch, req_states):
+         if not isinstance(model_output, torch.Tensor):
+@@ -675,6 +824,7 @@ class MossDelayModelState(OmniModelState):
+             last_h = model_output.index_select(0, last_tok)
+ 
+         slots_gpu = input_batch.idx_mapping[:num_reqs].long()
++        slots_np = input_batch.idx_mapping_np[:num_reqs]
+         self._step_last_h = last_h
+ 
+         valid_u8_np = np.fromiter((1 if ok else 0 for ok in valid_mask), dtype=np.uint8, count=num_reqs)
+@@ -684,7 +834,6 @@ class MossDelayModelState(OmniModelState):
+             valid_u8_gpu = _metadata_to_device(valid_u8_np, self._device)
+         self._step_valid_mask_gpu = valid_u8_gpu
+ 
+-        # Stash GPU state tuple for compute_logits fallback (mixed/text/prefill steps).
+         self.model._delay_gpu_state = (
+             input_batch.idx_mapping[:num_reqs],
+             valid_u8_gpu,
+@@ -695,7 +844,7 @@ class MossDelayModelState(OmniModelState):
+             self._max_new_frames,
+         )
+ 
+-        step_codes = self._sample_audio_codes_gpu(last_h, slots_gpu)
++        step_codes = self._sample_audio_codes_gpu(last_h, slots_gpu, slots_np, valid_mask)
+         if all(valid_mask):
+             self._current_codes.index_copy_(0, slots_gpu, step_codes)
+         else:
+@@ -717,14 +866,7 @@ class MossDelayModelState(OmniModelState):
+         return model_output, snapshot
+ 
+     def sample_determined_tokens(self, batch, sampler) -> SamplerOutput | None:
+-        """Exact 2-token + forced-token audio-mode fast path bypassing 155K text_lm_head.
+-
+-        Triggered only when every request in the step is mathematically proven
+-        to be in audio mode (with >=4-step safety margin via the async ring)
+-        and no unsupported sampling features (logprobs, logit_bias, penalties,
+-        bad_words, custom logits processors, thinking budget, trace replay)
+-        are active.
+-        """
++        """Exact 2-token + forced-token audio-mode fast path bypassing 155K text_lm_head."""
+         if not self._step_all_safe_audio or type(sampler) is not Sampler:
+             return None
+         last_h = self._step_last_h
+diff --git a/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py b/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py
+index 1b155e5..29bb89c 100644
+--- a/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py
++++ b/vllm_omni/model_executor/models/moss_tts/delay_state_kernels.py
+@@ -8,10 +8,16 @@ by UVA (host-mapped) index arrays, eliminating per-step CPU-GPU sync barriers,
+ Python state-dict allocations, and full-vocab text LM head + sort + Gumbel
+ overhead on audio-mode decode steps while preserving exact mathematical
+ equivalence.
++
++Also provides exact FP32 decoupled audio-head sampling (temperature, per-request
++per-head repetition penalty bitmask, tie-inclusive top-k, top-p matching
++``inference_utils.py::apply_top_p_optimized``, greedy ``temperature<=0``) on
++both CUDA (Triton) and CPU (PyTorch reference).
+ """
+ 
+ from __future__ import annotations
+ 
++import numpy as np
+ import torch
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.worker.gpu.sample.gumbel import (
+@@ -20,6 +26,47 @@ from vllm.v1.worker.gpu.sample.gumbel import (
+     murmur3_uniform64,
+ )
+ 
++SEEN_MASK_WORDS = 32  # 32 * 32 = 1024 bits for audio_vocab_size == 1024
++
++
++def encode_seen_mask(
++    prev_tokens: torch.Tensor | None,
++    n_vq: int,
++    audio_vocab_size: int = 1024,
++    *,
++    window: int = 0,
++) -> torch.Tensor:
++    """Encode ``prev_tokens`` shaped ``(T, n_vq)`` into a ``(n_vq, words)`` int32 bitmask.
++
++    Ignores out-of-range / pad codes (``< 0`` or ``>= audio_vocab_size``).
++    When ``window > 0``, considers only the last ``window`` non-pad rows per head.
++    Uses ``uint32`` bit arithmetic viewed as ``int32`` so bit 31 never overflows.
++    """
++    words = (audio_vocab_size + 31) // 32
++    arr = np.zeros((n_vq, words), dtype=np.uint32)
++    if prev_tokens is None or not isinstance(prev_tokens, torch.Tensor) or prev_tokens.numel() == 0:
++        return torch.from_numpy(arr.view(np.int32))
++    toks = prev_tokens.detach().to("cpu", dtype=torch.long)
++    if toks.dim() == 1:
++        if toks.numel() % n_vq != 0:
++            return torch.from_numpy(arr.view(np.int32))
++        toks = toks.view(-1, n_vq)
++    elif toks.dim() != 2 or toks.shape[1] < n_vq:
++        return torch.from_numpy(arr.view(np.int32))
++    toks = toks[:, :n_vq]
++    for q in range(n_vq):
++        col = toks[:, q]
++        valid = col[(col >= 0) & (col < audio_vocab_size)]
++        if valid.numel() == 0:
++            continue
++        if window > 0 and valid.numel() > window:
++            valid = valid[-window:]
++        vals = valid.unique().numpy()
++        w_idx = vals >> 5
++        bits = np.uint32(1) << (vals & 31).astype(np.uint32)
++        np.bitwise_or.at(arr[q], w_idx, bits)
++    return torch.from_numpy(arr.view(np.int32))
++
+ 
+ @triton.jit
+ def _reset_delay_slots_kernel(
+@@ -30,9 +77,12 @@ def _reset_delay_slots_kernel(
+     Step,
+     MaxNewFrames,
+     CurrentCodes,
++    SeenMask,
+     NVQ: tl.constexpr,
+     PAD: tl.constexpr,
+     BQ: tl.constexpr,
++    HAS_SEEN_MASK: tl.constexpr,
++    MASK_WORDS: tl.constexpr,
+ ):
+     i = tl.program_id(0)
+     slot = tl.load(Slots + i).to(tl.int64)
+@@ -47,6 +97,12 @@ def _reset_delay_slots_kernel(
+         tl.full((BQ,), PAD, CurrentCodes.dtype.element_ty),
+         mask=q < NVQ,
+     )
++    if HAS_SEEN_MASK:
++        w = tl.arange(0, MASK_WORDS)
++        zeros = tl.zeros((MASK_WORDS,), dtype=tl.int32)
++        base = SeenMask + slot * NVQ * MASK_WORDS
++        for head in range(0, NVQ):
++            tl.store(base + head * MASK_WORDS + w, zeros)
+ 
+ 
+ def reset_delay_slots(
+@@ -58,6 +114,7 @@ def reset_delay_slots(
+     max_new_frames: torch.Tensor,
+     current_codes: torch.Tensor,
+     pad: int,
++    seen_mask: torch.Tensor | None = None,
+ ) -> None:
+     """Reset admitted request slots in one kernel (``slots`` may be a UVA view)."""
+     n = int(slots.shape[0])
+@@ -71,8 +128,13 @@ def reset_delay_slots(
+         step[s] = 0
+         max_new_frames[s] = -1
+         current_codes[s] = pad
++        if seen_mask is not None:
++            seen_mask[s] = 0
+         return
+     nvq = int(current_codes.shape[1])
++    has_mask = seen_mask is not None
++    mask_words = int(seen_mask.shape[2]) if has_mask else SEEN_MASK_WORDS
++    mask_ptr = seen_mask if has_mask else audio_lengths
+     _reset_delay_slots_kernel[(n,)](
+         slots,
+         audio_lengths,
+@@ -81,9 +143,12 @@ def reset_delay_slots(
+         step,
+         max_new_frames,
+         current_codes,
++        mask_ptr,
+         NVQ=nvq,
+         PAD=pad,
+         BQ=triton.next_power_of_2(nvq),
++        HAS_SEEN_MASK=has_mask,
++        MASK_WORDS=mask_words,
+         num_warps=1,
+     )
+ 
+@@ -646,12 +711,22 @@ def _sample_audio_head_topk_kernel(
+     Slots,
+     AudioLen,
+     DelayLen,
++    Temps,
++    TopPs,
++    TopKs,
++    RepPenalties,
++    SeenMask,
+     Out,
+     NVQ: tl.constexpr,
+     AV: tl.constexpr,
+     PAD_CODE: tl.constexpr,
+-    TOP_K: tl.constexpr,
+-    INV_TEMP: tl.constexpr,
++    HAS_PER_SLOT_PARAMS: tl.constexpr,
++    DEFAULT_TEMP: tl.constexpr,
++    DEFAULT_TOP_P: tl.constexpr,
++    DEFAULT_TOP_K: tl.constexpr,
++    HAS_SEEN_MASK: tl.constexpr,
++    UPDATE_SEEN_MASK: tl.constexpr,
++    MASK_WORDS: tl.constexpr,
+ ):
+     b = tl.program_id(0).to(tl.int64)
+     q = tl.program_id(1).to(tl.int64)
+@@ -667,12 +742,69 @@ def _sample_audio_head_topk_kernel(
+ 
+     idx = tl.arange(0, AV)
+     row_ptr = Logits + b * logits_s0 + q * logits_s1
+-    # Matches PyTorch `all_logits / 1.7` in BF16 (or FP32) then exact tie-inclusive top_k.
+-    x = tl.load(row_ptr + idx).to(tl.float32) * INV_TEMP
+-    sorted_x = tl.sort(x, dim=0, descending=True)
+-    kth = tl.sum(tl.where(idx == (TOP_K - 1), sorted_x, 0.0), axis=0)
++    raw_x = tl.load(row_ptr + idx).to(tl.float32)
+ 
+-    alive = x >= kth
++    if HAS_PER_SLOT_PARAMS:
++        temp = tl.load(Temps + slot).to(tl.float32)
++        top_p = tl.load(TopPs + slot).to(tl.float32)
++        top_k = tl.load(TopKs + slot).to(tl.int32)
++        rp = tl.load(RepPenalties + slot).to(tl.float32)
++    else:
++        temp = tl.full((), DEFAULT_TEMP, tl.float32)
++        top_p = tl.full((), DEFAULT_TOP_P, tl.float32)
++        top_k = tl.full((), DEFAULT_TOP_K, tl.int32)
++        rp = tl.full((), 1.0, tl.float32)
++
++    # 1. Temperature scaling (matching modeling_moss_tts.py:447-451, 493)
++    do_sample = temp > 0.0
++    denom = tl.where(do_sample, temp, 1.0)
++    x = raw_x / denom
++
++    # 2. Strictly per-request, per-head repetition penalty (inference_utils.py:72-97)
++    mask_base = SeenMask + (slot * NVQ + q) * MASK_WORDS
++    if HAS_SEEN_MASK:
++        word_idx = idx >> 5
++        bit_idx = (idx & 31).to(tl.uint32)
++        mask_word = tl.load(mask_base + word_idx).to(tl.uint32, bitcast=True)
++        is_seen = ((mask_word >> bit_idx) & 1) != 0
++        apply_rp = (rp != 1.0) & is_seen
++        x = tl.where(apply_rp, tl.where(x > 0.0, x / rp, x * rp), x)
++
++    # 3. Greedy exit (temp <= 0.0)
++    if not do_sample:
++        max_v = tl.max(x, axis=0)
++        picked = tl.min(tl.where(x == max_v, idx, AV), axis=0)
++        if HAS_SEEN_MASK and UPDATE_SEEN_MASK:
++            if rp != 1.0:
++                p_word = picked >> 5
++                p_bit = tl.full((), 1, tl.uint32) << (picked & 31).to(tl.uint32)
++                old_w = tl.load(mask_base + p_word).to(tl.uint32, bitcast=True)
++                tl.store(mask_base + p_word, (old_w | p_bit).to(tl.int32, bitcast=True))
++        tl.store(Out + b * NVQ + q, picked.to(tl.int64))
++        return
++
++    # 4. Exact tie-inclusive top-k filtering
++    sorted_x = tl.sort(x, dim=0, descending=True)
++    use_topk = (top_k > 0) & (top_k < AV)
++    k_idx = tl.where(use_topk, top_k - 1, AV - 1)
++    kth = tl.sum(tl.where(idx == k_idx, sorted_x, 0.0), axis=0)
++    alive = tl.where(use_topk, x >= kth, True)
++    s_alive = tl.where(use_topk, sorted_x >= kth, True)
++
++    # 5. Exact FP32 top-p cutoff matching inference_utils.py::apply_top_p_optimized
++    #    (keeps the first token whose cumulative probability exceeds top_p).
++    use_topp = top_p < 1.0
++    m_s = tl.max(tl.where(s_alive, sorted_x, float("-inf")), axis=0)
++    s_e = tl.where(s_alive, tl.exp(sorted_x - m_s), 0.0)
++    s_p = s_e / tl.sum(s_e, axis=0)
++    s_cum = tl.cumsum(s_p, axis=0)
++    first_exceed = tl.min(tl.where(s_cum > top_p, idx, AV - 1), axis=0)
++    last_s_alive = tl.max(tl.where(s_alive, idx, 0), axis=0)
++    last_keep = tl.minimum(first_exceed, last_s_alive)
++    p_cutoff = tl.sum(tl.where(idx == last_keep, sorted_x, 0.0), axis=0)
++    alive = tl.where(use_topp, alive & (x >= p_cutoff), alive)
++
++    # 6. Final exact FP32 softmax + inverse-CDF categorical sample
+     x_masked = tl.where(alive, x, float("-inf"))
+     m = tl.max(x_masked, axis=0)
+     e = tl.where(alive, tl.exp(x_masked - m), 0.0)
+@@ -681,31 +813,165 @@ def _sample_audio_head_topk_kernel(
+     u = tl.load(RandU + b * NVQ + q).to(tl.float32)
+     last_alive = tl.max(tl.where(alive, idx, 0), axis=0)
+     picked = tl.minimum(tl.sum((cdf <= u).to(tl.int32), axis=0), last_alive)
++
++    # 7. In-place bitmask update (unique (slot, q) per CTA -> zero race)
++    if HAS_SEEN_MASK and UPDATE_SEEN_MASK:
++        if rp != 1.0:
++            p_word = picked >> 5
++            p_bit = tl.full((), 1, tl.uint32) << (picked & 31).to(tl.uint32)
++            old_w = tl.load(mask_base + p_word).to(tl.uint32, bitcast=True)
++            tl.store(mask_base + p_word, (old_w | p_bit).to(tl.int32, bitcast=True))
++
+     tl.store(Out + b * NVQ + q, picked.to(tl.int64))
+ 
+ 
++def compute_audio_sampling_probs(
++    logits_1d: torch.Tensor,
++    *,
++    temperature: float = 1.7,
++    top_p: float = 1.0,
++    top_k: int = 25,
++    repetition_penalty: float = 1.0,
++    seen_mask_words: torch.Tensor | None = None,
++    audio_vocab_size: int = 1024,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Exact FP32 reference filtering & probability computation for a single head.
++
++    Mirrors ``_sample_audio_head_topk_kernel`` step-for-step so CPU execution
++    and analytical unit tests share identical semantics with the Triton kernel.
++    Returns ``(filtered_logits_fp32, probs_fp32)`` of shape ``(audio_vocab_size,)``.
++    """
++    x = logits_1d[:audio_vocab_size].to(torch.float32).clone()
++    do_sample = temperature > 0.0
++    if do_sample:
++        x = x / float(temperature)
++    if seen_mask_words is not None and repetition_penalty != 1.0:
++        idx = torch.arange(audio_vocab_size, device=x.device, dtype=torch.long)
++        word_idx = idx >> 5
++        bit_idx = (idx & 31).to(torch.int32)
++        words = seen_mask_words.to(device=x.device, dtype=torch.int32)
++        is_seen = ((words[word_idx] >> bit_idx) & 1) != 0
++        rp = float(repetition_penalty)
++        x = torch.where(is_seen, torch.where(x > 0.0, x / rp, x * rp), x)
++
++    if not do_sample:
++        probs = torch.zeros_like(x)
++        probs[int(torch.argmax(x).item())] = 1.0
++        return x, probs
++
++    sorted_x, _ = torch.sort(x, descending=True)
++    use_topk = 0 < top_k < audio_vocab_size
++    if use_topk:
++        kth = sorted_x[top_k - 1]
++        alive = x >= kth
++        s_alive = sorted_x >= kth
++    else:
++        alive = torch.ones(audio_vocab_size, dtype=torch.bool, device=x.device)
++        s_alive = alive
++
++    if top_p < 1.0:
++        s_masked = torch.where(s_alive, sorted_x, torch.tensor(float("-inf"), device=x.device, dtype=torch.float32))
++        s_p = torch.softmax(s_masked, dim=-1)
++        s_cum = torch.cumsum(s_p, dim=-1)
++        exceed = (s_cum > float(top_p)).nonzero(as_tuple=False)
++        first_exceed = int(exceed[0].item()) if exceed.numel() > 0 else (audio_vocab_size - 1)
++        last_s_alive = int(s_alive.nonzero(as_tuple=False)[-1].item())
++        last_keep = min(first_exceed, last_s_alive)
++        p_cutoff = sorted_x[last_keep]
++        alive = alive & (x >= p_cutoff)
++
++    x_masked = torch.where(alive, x, torch.tensor(float("-inf"), device=x.device, dtype=torch.float32))
++    probs = torch.softmax(x_masked, dim=-1)
++    return x_masked, probs
++
++
+ def sample_audio_head_topk(
+     all_logits: torch.Tensor,
+     slots: torch.Tensor,
+     audio_lengths: torch.Tensor,
+     delayed_lengths: torch.Tensor,
+     *,
+-    audio_vocab_size: int,
+-    pad_code: int,
++    audio_vocab_size: int = 1024,
++    pad_code: int = 1024,
+     top_k: int = 25,
+     temperature: float = 1.7,
++    top_p: float = 1.0,
++    temperatures: torch.Tensor | None = None,
++    top_ps: torch.Tensor | None = None,
++    top_ks: torch.Tensor | None = None,
++    rep_penalties: torch.Tensor | None = None,
++    seen_mask: torch.Tensor | None = None,
++    update_seen_mask: bool = True,
++    rand_u: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+-    """Fused mask + temp + tie-inclusive top-k + softmax + categorical sample.
++    """Fused decoupled audio-head sampler (temp + per-req rep_penalty + top-k + top-p).
+ 
+-    Replaces 8 eager PyTorch ops on ``(B, n_vq, audio_vocab_size + 1)`` with one
+-    register-resident Triton kernel (~25 us vs ~500 us at B=128).
++    Runs a single register-resident Triton kernel on CUDA (~30 us at B=128) and
++    an exact matching FP32 PyTorch implementation on CPU. Backward-compatible
++    with scalar ``(temperature, top_p, top_k)`` calls when per-slot tensors are
++    omitted.
+     """
+     b, n_vq, vocab_p1 = all_logits.shape
+-    assert audio_vocab_size == 1024 and pad_code == 1024 and vocab_p1 == 1025
+-    rand_u = torch.rand((b, n_vq), dtype=torch.float32, device=all_logits.device)
+     out = torch.empty((b, n_vq), dtype=torch.long, device=all_logits.device)
+     if b == 0:
+         return out
++    if rand_u is None:
++        rand_u = torch.rand((b, n_vq), dtype=torch.float32, device=all_logits.device)
++
++    has_per_slot = (
++        temperatures is not None
++        and top_ps is not None
++        and top_ks is not None
++        and rep_penalties is not None
++    )
++
++    if not all_logits.is_cuda or audio_vocab_size != 1024 or pad_code != 1024 or vocab_p1 != 1025:
++        for bi in range(b):
++            slot = int(slots[bi].item())
++            al = int(audio_lengths[slot].item())
++            dl = int(delayed_lengths[slot].item())
++            active_start = max(0, dl)
++            active_end = min(n_vq, al)
++            if has_per_slot:
++                t_val = float(temperatures[slot].item())
++                p_val = float(top_ps[slot].item())
++                k_val = int(top_ks[slot].item())
++                rp_val = float(rep_penalties[slot].item())
++            else:
++                t_val, p_val, k_val, rp_val = float(temperature), float(top_p), int(top_k), 1.0
++            for q in range(n_vq):
++                if q < active_start or q >= active_end:
++                    out[bi, q] = pad_code
++                    continue
++                row_mask = seen_mask[slot, q] if (seen_mask is not None and rp_val != 1.0) else None
++                x_filt, probs = compute_audio_sampling_probs(
++                    all_logits[bi, q],
++                    temperature=t_val,
++                    top_p=p_val,
++                    top_k=k_val,
++                    repetition_penalty=rp_val,
++                    seen_mask_words=row_mask,
++                    audio_vocab_size=audio_vocab_size,
++                )
++                if t_val <= 0.0:
++                    picked = int(torch.argmax(x_filt).item())
++                else:
++                    cdf = torch.cumsum(probs, dim=-1)
++                    u_val = float(rand_u[bi, q].item())
++                    alive_idx = (probs > 0.0).nonzero(as_tuple=False)
++                    last_alive = int(alive_idx[-1].item()) if alive_idx.numel() > 0 else 0
++                    picked = min(int((cdf <= u_val).sum().item()), last_alive)
++                if seen_mask is not None and update_seen_mask and rp_val != 1.0:
++                    bit_pos = picked & 31
++                    bit_val = -2147483648 if bit_pos == 31 else (1 << bit_pos)
++                    seen_mask[slot, q, picked >> 5] |= bit_val
++                out[bi, q] = picked
++        return out
++
++    has_seen = seen_mask is not None
++    mask_words = int(seen_mask.shape[2]) if has_seen else SEEN_MASK_WORDS
++    dummy_f32 = rand_u
++    dummy_i32 = audio_lengths
+     _sample_audio_head_topk_kernel[(b, n_vq)](
+         all_logits,
+         int(all_logits.stride(0)),
+@@ -714,20 +980,33 @@ def sample_audio_head_topk(
+         slots,
+         audio_lengths,
+         delayed_lengths,
++        temperatures if has_per_slot else dummy_f32,
++        top_ps if has_per_slot else dummy_f32,
++        top_ks if has_per_slot else dummy_i32,
++        rep_penalties if has_per_slot else dummy_f32,
++        seen_mask if has_seen else dummy_i32,
+         out,
+         NVQ=n_vq,
+         AV=1024,
+         PAD_CODE=pad_code,
+-        TOP_K=top_k,
+-        INV_TEMP=1.0 / max(temperature, 1e-6),
++        HAS_PER_SLOT_PARAMS=has_per_slot,
++        DEFAULT_TEMP=float(temperature),
++        DEFAULT_TOP_P=float(top_p),
++        DEFAULT_TOP_K=int(top_k),
++        HAS_SEEN_MASK=has_seen,
++        UPDATE_SEEN_MASK=bool(update_seen_mask),
++        MASK_WORDS=mask_words,
+         num_warps=4,
+     )
+     return out
+ 
+ 
+ __all__ = [
++    "SEEN_MASK_WORDS",
+     "advance_delay_state",
+     "apply_delay_logits_mask",
++    "compute_audio_sampling_probs",
++    "encode_seen_mask",
+     "fused_decode_embed",
+     "reset_delay_slots",
+     "sample_audio_head_topk",
+diff --git a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+index a3107dc..a9543f9 100644
+--- a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
++++ b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+@@ -46,6 +46,76 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++# Default audio-head sampling hyperparameters (preserved bit-exact from c1aca6a
++# whenever per-request/YAML/env overrides are omitted).
++DEFAULT_AUDIO_TEMPERATURE: float = 1.7
++DEFAULT_AUDIO_TOP_P: float = 1.0
++DEFAULT_AUDIO_TOP_K: int = 25
++DEFAULT_AUDIO_REPETITION_PENALTY: float = 1.0
++DEFAULT_AUDIO_REPETITION_PENALTY_WINDOW: int = 0
++
++_AUDIO_SAMPLING_ENV_KEYS: dict[str, str] = {
++    "audio_temperature": "MOSS_AUDIO_TEMPERATURE",
++    "audio_top_p": "MOSS_AUDIO_TOP_P",
++    "audio_top_k": "MOSS_AUDIO_TOP_K",
++    "audio_repetition_penalty": "MOSS_AUDIO_REPETITION_PENALTY",
++    "audio_repetition_penalty_window": "MOSS_AUDIO_REPETITION_PENALTY_WINDOW",
++}
++
++
++def _unwrap_scalar(val: Any) -> Any:
++    if isinstance(val, (list, tuple)):
++        return val[0] if val else None
++    return val
++
++
++def resolve_audio_sampling_params(
++    info_dict: dict[str, Any] | None = None,
++    sampling_params: Any = None,
++) -> tuple[float, float, int, float, int]:
++    """Resolve ``(audio_temperature, audio_top_p, audio_top_k, audio_repetition_penalty, window)``.
++
++    Precedence:
++      1. ``info_dict`` (``additional_information`` / ``intermediate_buffer``)
++      2. ``sampling_params.extra_args`` (YAML ``default_sampling_params.extra_args`` / HTTP ``extra_params``)
++      3. Environment variables ``MOSS_AUDIO_*``
++      4. ``c1aca6a`` defaults (``1.7, 1.0, 25, 1.0, 0``)
++    """
++    import os
++
++    extra_args = getattr(sampling_params, "extra_args", None) if sampling_params is not None else None
++    if not isinstance(extra_args, dict):
++        extra_args = {}
++    info = info_dict if isinstance(info_dict, dict) else {}
++
++    def _pick(key: str, default: Any, caster: Any) -> Any:
++        raw = _unwrap_scalar(info.get(key))
++        if raw is None:
++            raw = _unwrap_scalar(extra_args.get(key))
++        if raw is None:
++            env_val = os.environ.get(_AUDIO_SAMPLING_ENV_KEYS[key], "").strip()
++            if env_val:
++                raw = env_val
++        if raw is None:
++            return default
++        return caster(raw)
++
++    temp = _pick("audio_temperature", DEFAULT_AUDIO_TEMPERATURE, float)
++    top_p = _pick("audio_top_p", DEFAULT_AUDIO_TOP_P, float)
++    top_k = _pick("audio_top_k", DEFAULT_AUDIO_TOP_K, int)
++    rep_penalty = _pick("audio_repetition_penalty", DEFAULT_AUDIO_REPETITION_PENALTY, float)
++    rep_window = _pick("audio_repetition_penalty_window", DEFAULT_AUDIO_REPETITION_PENALTY_WINDOW, int)
++
++    if temp < 0.0:
++        raise ValueError(f"audio_temperature must be >= 0.0, got {temp}")
++    if not (0.0 < top_p <= 1.0):
++        raise ValueError(f"audio_top_p must be in (0.0, 1.0], got {top_p}")
++    if rep_penalty <= 0.0:
++        raise ValueError(f"audio_repetition_penalty must be > 0.0, got {rep_penalty}")
++    if rep_window < 0:
++        raise ValueError(f"audio_repetition_penalty_window must be >= 0, got {rep_window}")
++    return temp, top_p, top_k, rep_penalty, rep_window
++
+ 
+ def _maybe_prefix(prefix: str, name: str) -> str:
+     return f"{prefix}.{name}" if prefix else name
+@@ -785,20 +855,20 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         self,
+         last_h_batch: torch.Tensor,  # (B_act, H)
+         active_bounds: list[tuple[int, int]],
++        *,
++        per_req_params: list[tuple[float, float, int, float, int]] | None = None,
++        per_req_seen_masks: list[torch.Tensor | None] | None = None,
+     ) -> torch.Tensor:  # (B_act, n_vq)
+-        """Batched audio head projection + top-k/temperature sampling.
++        """Batched audio head projection + decoupled sampling (temp/top-p/top-k/rep-penalty).
+ 
+         Performs ONE GEMM ``(B_act, H) @ (H, n_vq*(V+1))`` across all active
+-        requests in the batch, preserving exact ``audio_temp=1.7``,
+-        ``audio_top_k=25``, tie-inclusive top-k masking, and
+-        ``[active_start, active_end)`` semantics.
++        requests in the batch. When ``per_req_params`` is omitted or matches
++        defaults (``1.7 / 1.0 / 25 / 1.0``), preserves exact c1aca6a behavior.
+         """
+         device = last_h_batch.device
+         b_act = int(last_h_batch.shape[0])
+         n_vq = self.n_vq
+         vocab_p1 = self.audio_vocab_size + 1
+-        audio_top_k = 25
+-        audio_temp = 1.7
+ 
+         w_2d = self._get_stacked_audio_head_w_2d()
+         if w_2d is not None:
+@@ -806,34 +876,83 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         else:
+             all_logits = torch.stack([head(last_h_batch) for head in self.audio_heads], dim=1)
+ 
+-        all_logits[:, :, -1] = float("-inf")
+-        all_logits[:, :, self.audio_pad_code] = float("-inf")
+-
+-        all_full_active = all(s == 0 and e == n_vq for s, e in active_bounds)
+-        if all_full_active:
+-            active_logits = all_logits.reshape(b_act * n_vq, vocab_p1)
++        is_default_mode = per_req_params is None or all(
++            t == DEFAULT_AUDIO_TEMPERATURE
++            and p == DEFAULT_AUDIO_TOP_P
++            and k == DEFAULT_AUDIO_TOP_K
++            and rp == DEFAULT_AUDIO_REPETITION_PENALTY
++            for (t, p, k, rp, _w) in per_req_params
++        )
++        if is_default_mode:
++            audio_top_k = DEFAULT_AUDIO_TOP_K
++            audio_temp = DEFAULT_AUDIO_TEMPERATURE
++            all_logits[:, :, -1] = float("-inf")
++            all_logits[:, :, self.audio_pad_code] = float("-inf")
++
++            all_full_active = all(s == 0 and e == n_vq for s, e in active_bounds)
++            if all_full_active:
++                active_logits = all_logits.reshape(b_act * n_vq, vocab_p1)
++                active_logits = active_logits / max(audio_temp, 1e-6)
++                if audio_top_k > 0 and audio_top_k < vocab_p1:
++                    top_vals, _ = torch.topk(active_logits, audio_top_k, dim=-1)
++                    kth = top_vals[:, -1:]
++                    active_logits = active_logits.masked_fill(active_logits < kth, float("-inf"))
++                probs = torch.softmax(active_logits, dim=-1)
++                return torch.multinomial(probs, num_samples=1).reshape(b_act, n_vq).long()
++
++            flat_indices = [b * n_vq + q for b, (s, e) in enumerate(active_bounds) for q in range(s, e)]
++            idx_t = torch.tensor(flat_indices, dtype=torch.long, device=device)
++            active_logits = all_logits.reshape(b_act * n_vq, vocab_p1).index_select(0, idx_t)
+             active_logits = active_logits / max(audio_temp, 1e-6)
+             if audio_top_k > 0 and audio_top_k < vocab_p1:
+                 top_vals, _ = torch.topk(active_logits, audio_top_k, dim=-1)
+                 kth = top_vals[:, -1:]
+                 active_logits = active_logits.masked_fill(active_logits < kth, float("-inf"))
+             probs = torch.softmax(active_logits, dim=-1)
+-            return torch.multinomial(probs, num_samples=1).reshape(b_act, n_vq).long()
+-
+-        flat_indices = [b * n_vq + q for b, (s, e) in enumerate(active_bounds) for q in range(s, e)]
+-        idx_t = torch.tensor(flat_indices, dtype=torch.long, device=device)
+-        active_logits = all_logits.reshape(b_act * n_vq, vocab_p1).index_select(0, idx_t)
+-        active_logits = active_logits / max(audio_temp, 1e-6)
+-        if audio_top_k > 0 and audio_top_k < vocab_p1:
+-            top_vals, _ = torch.topk(active_logits, audio_top_k, dim=-1)
+-            kth = top_vals[:, -1:]
+-            active_logits = active_logits.masked_fill(active_logits < kth, float("-inf"))
+-        probs = torch.softmax(active_logits, dim=-1)
+-        sampled = torch.multinomial(probs, num_samples=1).squeeze(-1).long()
+-
+-        codes_flat = torch.full((b_act * n_vq,), self.audio_pad_code, dtype=torch.long, device=device)
+-        codes_flat.index_copy_(0, idx_t, sampled)
+-        return codes_flat.view(b_act, n_vq)
++            sampled = torch.multinomial(probs, num_samples=1).squeeze(-1).long()
++
++            codes_flat = torch.full((b_act * n_vq,), self.audio_pad_code, dtype=torch.long, device=device)
++            codes_flat.index_copy_(0, idx_t, sampled)
++            return codes_flat.view(b_act, n_vq)
++
++        # Decoupled per-request sampling path (supports top_p, rep_penalty, greedy, custom temp/top_k)
++        from .delay_state_kernels import sample_audio_head_topk
++
++        slots = torch.arange(b_act, dtype=torch.long, device=device)
++        al_t = torch.tensor([e for _s, e in active_bounds], dtype=torch.int32, device=device)
++        dl_t = torch.tensor([s for s, _e in active_bounds], dtype=torch.int32, device=device)
++        temps_t = torch.tensor([x[0] for x in per_req_params], dtype=torch.float32, device=device)
++        topps_t = torch.tensor([x[1] for x in per_req_params], dtype=torch.float32, device=device)
++        topks_t = torch.tensor([x[2] for x in per_req_params], dtype=torch.int32, device=device)
++        rps_t = torch.tensor([x[3] for x in per_req_params], dtype=torch.float32, device=device)
++        any_rp = any(x[3] != 1.0 for x in per_req_params)
++        seen_t = None
++        if any_rp:
++            words = (self.audio_vocab_size + 31) // 32
++            seen_t = torch.zeros((b_act, n_vq, words), dtype=torch.int32, device=device)
++            if per_req_seen_masks is not None:
++                for bi, m in enumerate(per_req_seen_masks):
++                    if isinstance(m, torch.Tensor):
++                        seen_t[bi].copy_(m.to(device=device, dtype=torch.int32))
++        sampled = sample_audio_head_topk(
++            all_logits,
++            slots,
++            al_t,
++            dl_t,
++            audio_vocab_size=self.audio_vocab_size,
++            pad_code=self.audio_pad_code,
++            temperatures=temps_t,
++            top_ps=topps_t,
++            top_ks=topks_t,
++            rep_penalties=rps_t,
++            seen_mask=seen_t,
++            update_seen_mask=any_rp,
++        )
++        if seen_t is not None and per_req_seen_masks is not None:
++            for bi, m in enumerate(per_req_seen_masks):
++                if isinstance(m, torch.Tensor):
++                    m.copy_(seen_t[bi].to(device=m.device))
++        return sampled
+ 
+     def _sample_audio_codes(
+         self,
+@@ -934,7 +1053,30 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+                 row_idx_t = torch.tensor(active_hidden_rows, dtype=torch.long, device=device)
+                 last_h_batch = hidden.index_select(0, row_idx_t)
+ 
+-            sampled_batch = self._sample_audio_codes_batch(last_h_batch, active_bounds)  # (B_act, n_vq)
++            act_params = [resolve_audio_sampling_params(info_dicts[idx]) for idx in active_req_indices]
++            any_rp_direct = any(p[3] != 1.0 for p in act_params)
++            act_seen: list[torch.Tensor | None] | None = None
++            if any_rp_direct:
++                from .delay_state_kernels import encode_seen_mask
++
++                act_seen = []
++                for idx, p in zip(active_req_indices, act_params, strict=True):
++                    info_i = info_dicts[idx]
++                    if p[3] == 1.0:
++                        act_seen.append(None)
++                        continue
++                    seen_i = info_i.get("_audio_seen_mask")
++                    if not isinstance(seen_i, torch.Tensor):
++                        ref_c = (info_i.get("codes") or {}).get("ref")
++                        seen_i = encode_seen_mask(ref_c, n_vq, self.audio_vocab_size, window=p[4]).to(device=device)
++                        info_i["_audio_seen_mask"] = seen_i
++                    act_seen.append(seen_i)
++            sampled_batch = self._sample_audio_codes_batch(
++                last_h_batch,
++                active_bounds,
++                per_req_params=act_params,
++                per_req_seen_masks=act_seen,
++            )  # (B_act, n_vq)
+ 
+             if n_act == num_reqs:
+                 step_codes = sampled_batch

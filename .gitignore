@@ -1,0 +1,46 @@
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local virtualenvs (directories or symlinks), checkpoints, and editable vllm-omni checkouts
+/.venv
+/.venv*
+/.cache/
+/checkpoints/
+/vllm-omni
+/vllm-omni-stock
+
+# Local environment overrides & secrets
+.env
+.env.local
+.env.*.local
+
+# Private voice references, datasets, benchmark outputs, and audio artifacts
+/data/
+/bench_data/
+/bench_results/
+/chunkwise_data/
+listening_pack*/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.pcm
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.tar
+*.tar.gz
+*.tgz
+
+# Generated verification JSON artifacts & logs
+verify/*.json
+*.log
+.run.lock
+.DS_Store

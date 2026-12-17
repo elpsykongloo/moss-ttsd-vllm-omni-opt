@@ -1,0 +1,23 @@
+From e0d758c6999ab69833893b015a969c18fcc8350a Mon Sep 17 00:00:00 2001
+From: elpsykongloo <yxchen5522@mails.jlu.edu.cn>
+Date: Thu, 17 Dec 2026 05:26:09 +0000
+Subject: [PATCH 4/4] M6 fix: keep update_seen_mask=any_rp for window=0 slots
+ in mixed window batches
+
+---
+ vllm_omni/model_executor/models/moss_tts/delay_model_state.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/vllm_omni/model_executor/models/moss_tts/delay_model_state.py b/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+index e8c4144..5909b13 100644
+--- a/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
++++ b/vllm_omni/model_executor/models/moss_tts/delay_model_state.py
+@@ -800,7 +800,7 @@ class MossDelayModelState(OmniModelState):
+             top_ks=self._audio_top_k,
+             rep_penalties=self._audio_rep_penalty,
+             seen_mask=self._audio_seen_mask if any_rp else None,
+-            update_seen_mask=(any_rp and not any_window),
++            update_seen_mask=any_rp,
+         )
+         if any_window:
+             self._update_windowed_seen_masks(codes, slots_np, valid_mask)
