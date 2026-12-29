@@ -7,6 +7,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -59,6 +60,14 @@ class MossChunkwiseSettings:
     audio_repetition_penalty: float | None
     ref_audio_mode: str
     retain_audio: bool
+    continuation: bool
+    audio_temperature_cn: float | None
+    audio_temperature_en: float | None
+    audio_repetition_penalty_window: int | None
+    ref_silence_ms: float
+    tts_normalize_text: bool
+    continuation_cn: bool | None
+    continuation_en: bool | None
 
 
 def parse_settings(argv: Sequence[str] | None = None) -> MossChunkwiseSettings:
@@ -89,9 +98,18 @@ def parse_settings(argv: Sequence[str] | None = None) -> MossChunkwiseSettings:
     parser.add_argument("--tts-top-p", type=float, required=True)
     parser.add_argument("--tts-top-k", type=int, required=True)
     parser.add_argument("--audio-temperature", type=float, default=None)
+    parser.add_argument("--audio-temperature-cn", type=float, default=None)
+    parser.add_argument("--audio-temperature-en", type=float, default=None)
     parser.add_argument("--audio-top-p", type=float, default=None)
     parser.add_argument("--audio-top-k", type=int, default=None)
     parser.add_argument("--audio-repetition-penalty", type=float, default=None)
+    parser.add_argument("--audio-repetition-penalty-window", type=int, default=None)
+    parser.add_argument("--ref-silence-ms", type=float, default=0.0)
+    parser.add_argument(
+        "--tts-normalize-text",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument(
         "--ref-audio-mode",
         choices=("base64", "file"),
@@ -102,18 +120,79 @@ def parse_settings(argv: Sequence[str] | None = None) -> MossChunkwiseSettings:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument(
+        "--continuation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--continuation-cn",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    parser.add_argument(
+        "--continuation-en",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
     arguments = vars(parser.parse_args(argv))
     arguments["datasets"] = tuple(arguments["datasets"])
     return MossChunkwiseSettings(**arguments)
+
+
+_MOSS_TTS_STRIP_CHARS = "【】《》（）『』「」\"“”～~"
+_MOSS_TTS_WS_RE = re.compile(r"\s+")
+
+
+def normalize_tts_text(text: str, language: str = "CN") -> str:
+    """Official MOSS-TTSD lightweight TTS-only cleanup (preserves alignment text unchanged)."""
+    out = text.replace("\n", " ")
+    for ch in _MOSS_TTS_STRIP_CHARS:
+        out = out.replace(ch, "")
+    if language == "CN":
+        out = out.replace("；", "，").replace(";", "，")
+        out = out.replace("——", "，").replace("……", "，").replace("...", "，")
+    out = _MOSS_TTS_WS_RE.sub(" ", out).strip()
+    return out
+
+
+def format_tts_input_text(
+    messages: Sequence[dict[str, object]],
+    language: str,
+    *,
+    normalize: bool = True,
+) -> str:
+    """Format multi-turn [S1]/[S2] script without space-shredding CJK BPE tokens.
+
+    In Qwen3 byte-level BPE (used by MOSS-TTSD-v1.0), '[S1] 午休' merges the
+    ASCII space with the leading UTF-8 byte of '午', corrupting turn-initial
+    Chinese characters. Using '[S1]午休[S2]喜剧' preserves exact intact tokens
+    for CN while keeping standard space-delimited formatting for EN.
+    """
+    parts: list[str] = []
+    for message in messages:
+        raw_text = str(message["text"])
+        clean_text = normalize_tts_text(raw_text, language) if normalize else raw_text
+        tag = f"[S{int(message['people_id']) + 1}]"
+        if language == "CN":
+            parts.append(f"{tag}{clean_text}")
+        else:
+            parts.append(f"{tag} {clean_text}")
+    return ("" if language == "CN" else " ").join(parts)
 
 
 def select_reference_pair(
     pool: Sequence[dict[str, object]],
     seed: str,
     speaker_two_reference_id: str | None = None,
+    pairs: Sequence[tuple[dict[str, object], dict[str, object]]] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     if not pool:
         raise ValueError("At least one reference audio is required")
+    if speaker_two_reference_id == "paired":
+        if not pairs:
+            raise ValueError("Paired reference mode requested but no pairs configured")
+        return random.Random(seed).choice(list(pairs))
     if speaker_two_reference_id is not None:
         speaker_two = next(
             (item for item in pool if item["id"] == speaker_two_reference_id), None
@@ -304,7 +383,15 @@ async def main(settings: MossChunkwiseSettings) -> None:
         ]
         if not selected:
             raise ValueError(f"No reference audio registered for {language}")
-        if not any(item["id"] == speaker_two_ids[language] for item in selected):
+        by_id = {item["id"]: item for item in selected}
+        lang_pairs: list[tuple[dict[str, object], dict[str, object]]] = []
+        for pair in registry.get("pairs", []):
+            if pair.get("language") == language and pair.get("s1") in by_id and pair.get("s2") in by_id:
+                lang_pairs.append((by_id[pair["s1"]], by_id[pair["s2"]]))
+        if speaker_two_ids[language] == "paired":
+            if not lang_pairs:
+                raise ValueError(f"Paired mode requested for {language} but no valid pairs in registry")
+        elif speaker_two_ids[language] not in by_id:
             raise ValueError(
                 f"Configured speaker 2 reference {speaker_two_ids[language]!r} "
                 f"is not registered for {language}"
@@ -321,7 +408,7 @@ async def main(settings: MossChunkwiseSettings) -> None:
                 encoded.append(
                     "data:audio/wav;base64," + base64.b64encode(audio).decode("ascii")
                 )
-        references[language] = (selected, encoded)
+        references[language] = (selected, encoded, lang_pairs)
     destinations = {
         dataset: output / "standard" / f"{dataset}.jsonl"
         for dataset in sources_by_dataset
@@ -379,6 +466,7 @@ async def main(settings: MossChunkwiseSettings) -> None:
                 "align_endpoints": len(align_pool.urls),
                 "ref_audio_mode": settings.ref_audio_mode,
                 "retain_audio": settings.retain_audio,
+                "continuation": settings.continuation,
             }
         ),
         flush=True,
@@ -458,9 +546,9 @@ async def main(settings: MossChunkwiseSettings) -> None:
             async def process(
                 dataset: str, record: DialogueRecord
             ) -> dict[str, object]:
-                pool, encoded_pool = references[record["language"]]
+                pool, encoded_pool, lang_pairs = references[record["language"]]
                 first_reference, second_reference = select_reference_pair(
-                    pool, record["id"], speaker_two_ids[record["language"]]
+                    pool, record["id"], speaker_two_ids[record["language"]], pairs=lang_pairs
                 )
                 selected = [first_reference, second_reference]
                 encoded = [
@@ -472,8 +560,13 @@ async def main(settings: MossChunkwiseSettings) -> None:
                     "top_p": settings.tts_top_p,
                     "top_k": settings.tts_top_k,
                 }
-                if settings.audio_temperature is not None:
-                    extra_params["audio_temperature"] = settings.audio_temperature
+                eff_audio_temp = settings.audio_temperature
+                if record["language"] == "CN" and settings.audio_temperature_cn is not None:
+                    eff_audio_temp = settings.audio_temperature_cn
+                elif record["language"] == "EN" and settings.audio_temperature_en is not None:
+                    eff_audio_temp = settings.audio_temperature_en
+                if eff_audio_temp is not None:
+                    extra_params["audio_temperature"] = eff_audio_temp
                 if settings.audio_top_p is not None:
                     extra_params["audio_top_p"] = settings.audio_top_p
                 if settings.audio_top_k is not None:
@@ -482,6 +575,17 @@ async def main(settings: MossChunkwiseSettings) -> None:
                     extra_params["audio_repetition_penalty"] = (
                         settings.audio_repetition_penalty
                     )
+                if settings.audio_repetition_penalty_window is not None:
+                    extra_params["audio_repetition_penalty_window"] = (
+                        settings.audio_repetition_penalty_window
+                    )
+                lang = record["language"]
+                if lang == "CN" and settings.continuation_cn is not None:
+                    use_continuation = settings.continuation_cn
+                elif lang == "EN" and settings.continuation_en is not None:
+                    use_continuation = settings.continuation_en
+                else:
+                    use_continuation = settings.continuation
                 identity = {
                     "dataset": dataset,
                     "record": record,
@@ -496,12 +600,17 @@ async def main(settings: MossChunkwiseSettings) -> None:
                         settings.tts_top_k,
                     ],
                     "audio_sampling": [
-                        settings.audio_temperature,
+                        eff_audio_temp,
                         settings.audio_top_p,
                         settings.audio_top_k,
                         settings.audio_repetition_penalty,
+                        settings.audio_repetition_penalty_window,
                     ],
                     "retain_audio": settings.retain_audio,
+                    "continuation": use_continuation,
+                    "ref_silence_ms": settings.ref_silence_ms,
+                    "tts_normalize_text": settings.tts_normalize_text,
+                    "ref_texts": [str(reference.get("text", "")) for reference in selected] if use_continuation else [],
                     **pipeline_sources,
                 }
                 fingerprint = hashlib.sha256(
@@ -509,24 +618,38 @@ async def main(settings: MossChunkwiseSettings) -> None:
                 ).hexdigest()
                 started = time.perf_counter()
                 messages = record["complete_content"]
+                tts_input_text = format_tts_input_text(
+                    messages, lang, normalize=settings.tts_normalize_text
+                )
                 async with tts_capacity:
                     tts_idx, tts_base = tts_pool.acquire()
                     try:
+                        speech_payload: dict[str, object] = {
+                            "model": settings.model_name,
+                            "voice": "default",
+                            "input": tts_input_text,
+                            "ref_audio": encoded[0],
+                            "ref_audio_2": encoded[1],
+                            "response_format": "wav",
+                            "max_new_tokens": settings.max_new_tokens,
+                            "extra_params": extra_params,
+                        }
+                        if settings.ref_silence_ms > 0.0:
+                            speech_payload["ref_silence_ms"] = settings.ref_silence_ms
+                        if use_continuation:
+                            t1 = str(selected[0].get("text", "")).strip()
+                            t2 = str(selected[1].get("text", "")).strip()
+                            if t1 and t2:
+                                if lang == "CN":
+                                    if not t1.startswith("[S1]"):
+                                        t1 = f"[S1]{t1}"
+                                    if not t2.startswith("[S2]"):
+                                        t2 = f"[S2]{t2}"
+                                speech_payload["ref_text"] = t1
+                                speech_payload["ref_text_2"] = t2
                         response = await client.post(
                             f"{tts_base}/v1/audio/speech",
-                            json={
-                                "model": settings.model_name,
-                                "voice": "default",
-                                "input": " ".join(
-                                    f"[S{message['people_id'] + 1}] {message['text']}"
-                                    for message in messages
-                                ),
-                                "ref_audio": encoded[0],
-                                "ref_audio_2": encoded[1],
-                                "response_format": "wav",
-                                "max_new_tokens": settings.max_new_tokens,
-                                "extra_params": extra_params,
-                            },
+                            json=speech_payload,
                         )
                     finally:
                         tts_pool.release(tts_idx)

@@ -6,12 +6,12 @@ source "$project_root/scripts/project_env.sh"
 
 # Runtime defaults. Edit this section or pass env overrides before starting a run.
 PYTHON_ENV=".venv-moss"                          # Project-local Python environment.
-INPUT_ROOT="data"                               # Directory containing distilled dataset folders.
+INPUT_ROOT="${INPUT_ROOT:-data}"                               # Directory containing distilled dataset folders.
 DATASETS=()                                     # Empty means all. Example: ("medlineplus" "HuggingFaceFW--finewiki").
-OUTPUT_ROOT="chunkwise_data"                     # Writes standard/<dataset>.jsonl and reports/ below this directory.
-REFERENCE_ROOT="data/tts-references"              # Directory containing references.json and registered audio.
-SPEAKER_TWO_CN_REFERENCE_ID="${SPEAKER_TWO_CN_REFERENCE_ID:-speaker-two-cn}" # Fixed Chinese assistant voice.
-SPEAKER_TWO_EN_REFERENCE_ID="${SPEAKER_TWO_EN_REFERENCE_ID:-speaker-two-en}" # Fixed English assistant voice.
+OUTPUT_ROOT="${OUTPUT_ROOT:-chunkwise_data}"                     # Writes standard/<dataset>.jsonl and reports/ below this directory.
+REFERENCE_ROOT="${REFERENCE_ROOT:-data/tts-references-v3}"              # Directory containing references.json and registered audio.
+SPEAKER_TWO_CN_REFERENCE_ID="${SPEAKER_TWO_CN_REFERENCE_ID:-cn-s2-ldc-warm-f}" # Fixed Chinese assistant voice.
+SPEAKER_TWO_EN_REFERENCE_ID="${SPEAKER_TWO_EN_REFERENCE_ID:-en-s2-calm-f}" # Fixed English assistant voice.
 TEMPORARY_ROOT="${TEMPORARY_ROOT:-/tmp/moss_chunkwise_opt}" # Fast local temporary audio staging directory.
 DEPLOYMENT_CONFIG="${DEPLOYMENT_CONFIG:-configs/moss-ttsd-1gpu-opt.yaml}" # Deployment config used in provenance fingerprints.
 CONCURRENCY="${CONCURRENCY:-1024}"               # Integer in 1..4096 for each service pool (8x128 for 8x H200).
@@ -19,16 +19,24 @@ TTS_URL="${TTS_URL:-http://127.0.0.1:8100,http://127.0.0.1:8101,http://127.0.0.1
 ALIGN_URL="${ALIGN_URL:-http://127.0.0.1:8092}"  # Base URL(s) of the running ForcedAlign service.
 REF_AUDIO_MODE="${REF_AUDIO_MODE:-file}"         # file (fast local URI) or base64.
 RETAIN_AUDIO="${RETAIN_AUDIO:-false}"            # Set true to retain lossless 24 kHz PCM_16 FLAC under standard/audio/.
+MOSS_CONTINUATION="${MOSS_CONTINUATION:-true}"   # Global fallback continuation mode.
+MOSS_CONTINUATION_CN="${MOSS_CONTINUATION_CN:-false}" # CN v3.1 default: pure generation mode (eliminates male->female drift & S2 childlike shift).
+MOSS_CONTINUATION_EN="${MOSS_CONTINUATION_EN:-true}"  # EN v2 default: continuation mode.
 MODEL_NAME="moss-ttsd"                            # Model name exposed by the TTS service.
 FLUSH_EVERY="${FLUSH_EVERY:-64}"                 # Positive record count per fsync batch.
 MAX_NEW_TOKENS=4096                              # Positive codec frame limit accepted by the deployed TTS model.
-TTS_TEMPERATURE="${TTS_TEMPERATURE:-1.1}"        # Positive backbone temperature (Arm D official MOSS-TTSD default).
+TTS_TEMPERATURE="${TTS_TEMPERATURE:-1.0}"        # Positive backbone temperature (Arm D official MOSS-TTSD default).
 TTS_TOP_P="${TTS_TOP_P:-0.9}"                    # Nucleus probability in (0, 1].
 TTS_TOP_K="${TTS_TOP_K:-50}"                     # Positive candidate count for backbone sampling.
 AUDIO_TEMPERATURE="${AUDIO_TEMPERATURE-1.1}"      # Audio-head temperature (Arm D default; set empty to inherit YAML).
-AUDIO_TOP_P="${AUDIO_TOP_P-0.9}"                  # Audio-head nucleus probability in (0, 1] (set empty to inherit YAML).
-AUDIO_TOP_K="${AUDIO_TOP_K-50}"                   # Audio-head top-k candidate count (set empty to inherit YAML).
-AUDIO_REPETITION_PENALTY="${AUDIO_REPETITION_PENALTY-1.1}" # Per-request audio-head repetition penalty (Arm D default; empty inherits YAML).
+AUDIO_TOP_P="${AUDIO_TOP_P-0.85}"                  # Audio-head nucleus probability in (0, 1] (set empty to inherit YAML).
+AUDIO_TOP_K="${AUDIO_TOP_K-30}"                   # Audio-head top-k candidate count (set empty to inherit YAML).
+AUDIO_TEMPERATURE_CN="${AUDIO_TEMPERATURE_CN-}"              # Optional CN-only audio temperature override.
+AUDIO_TEMPERATURE_EN="${AUDIO_TEMPERATURE_EN-}"              # Optional EN-only audio temperature override.
+AUDIO_REPETITION_PENALTY="${AUDIO_REPETITION_PENALTY-1.1}"   # Per-request audio-head repetition penalty (Arm D default; empty inherits YAML).
+AUDIO_REPETITION_PENALTY_WINDOW="${AUDIO_REPETITION_PENALTY_WINDOW-}" # Optional sliding window (frames; 64=~5.1s, 128=~10.2s, empty=full).
+REF_SILENCE_MS="${REF_SILENCE_MS:-0}"                        # Optional silence gap (ms) inserted between S1 and S2 reference clips.
+TTS_NORMALIZE_TEXT="${TTS_NORMALIZE_TEXT:-true}"             # Official MOSS-TTSD lightweight TTS-only punctuation cleanup.
 MAX_ALIGNMENT_SECONDS=300                        # Positive audio duration limit in seconds.
 REQUEST_TIMEOUT_SECONDS=1800                     # Positive HTTP request timeout in seconds.
 RETRY_ATTEMPTS=3                                 # Positive total attempts per record.
@@ -49,11 +57,50 @@ case "$RETAIN_AUDIO" in
     exit 2
     ;;
 esac
+case "$MOSS_CONTINUATION" in
+  true)  CONTINUATION_FLAG="--continuation" ;;
+  false) CONTINUATION_FLAG="--no-continuation" ;;
+  *)
+    printf 'Invalid MOSS_CONTINUATION=%q (must be true or false)\n' "$MOSS_CONTINUATION" >&2
+    exit 2
+    ;;
+esac
+CONTINUATION_LANG_ARGS=()
+case "$MOSS_CONTINUATION_CN" in
+  true)  CONTINUATION_LANG_ARGS+=(--continuation-cn) ;;
+  false) CONTINUATION_LANG_ARGS+=(--no-continuation-cn) ;;
+  "")    ;;
+  *)
+    printf 'Invalid MOSS_CONTINUATION_CN=%q (must be true, false, or empty)\n' "$MOSS_CONTINUATION_CN" >&2
+    exit 2
+    ;;
+esac
+case "$MOSS_CONTINUATION_EN" in
+  true)  CONTINUATION_LANG_ARGS+=(--continuation-en) ;;
+  false) CONTINUATION_LANG_ARGS+=(--no-continuation-en) ;;
+  "")    ;;
+  *)
+    printf 'Invalid MOSS_CONTINUATION_EN=%q (must be true, false, or empty)\n' "$MOSS_CONTINUATION_EN" >&2
+    exit 2
+    ;;
+esac
+case "$TTS_NORMALIZE_TEXT" in
+  true)  NORM_TEXT_FLAG="--tts-normalize-text" ;;
+  false) NORM_TEXT_FLAG="--no-tts-normalize-text" ;;
+  *)
+    printf 'Invalid TTS_NORMALIZE_TEXT=%q (must be true or false)\n' "$TTS_NORMALIZE_TEXT" >&2
+    exit 2
+    ;;
+esac
 AUDIO_SAMPLING_ARGS=()
 [[ -n "$AUDIO_TEMPERATURE" ]] && AUDIO_SAMPLING_ARGS+=(--audio-temperature "$AUDIO_TEMPERATURE")
+[[ -n "$AUDIO_TEMPERATURE_CN" ]] && AUDIO_SAMPLING_ARGS+=(--audio-temperature-cn "$AUDIO_TEMPERATURE_CN")
+[[ -n "$AUDIO_TEMPERATURE_EN" ]] && AUDIO_SAMPLING_ARGS+=(--audio-temperature-en "$AUDIO_TEMPERATURE_EN")
 [[ -n "$AUDIO_TOP_P" ]] && AUDIO_SAMPLING_ARGS+=(--audio-top-p "$AUDIO_TOP_P")
 [[ -n "$AUDIO_TOP_K" ]] && AUDIO_SAMPLING_ARGS+=(--audio-top-k "$AUDIO_TOP_K")
 [[ -n "$AUDIO_REPETITION_PENALTY" ]] && AUDIO_SAMPLING_ARGS+=(--audio-repetition-penalty "$AUDIO_REPETITION_PENALTY")
+[[ -n "$AUDIO_REPETITION_PENALTY_WINDOW" ]] && AUDIO_SAMPLING_ARGS+=(--audio-repetition-penalty-window "$AUDIO_REPETITION_PENALTY_WINDOW")
+AUDIO_SAMPLING_ARGS+=(--ref-silence-ms "$REF_SILENCE_MS" "$NORM_TEXT_FLAG")
 exec "$project_root/$PYTHON_ENV/bin/python" -m src.moss_chunkwise \
   --input-root "$INPUT_ROOT" \
   --datasets "${DATASETS[@]}" \
@@ -68,6 +115,8 @@ exec "$project_root/$PYTHON_ENV/bin/python" -m src.moss_chunkwise \
   --align-url "$ALIGN_URL" \
   --ref-audio-mode "$REF_AUDIO_MODE" \
   "$RETAIN_AUDIO_FLAG" \
+  "$CONTINUATION_FLAG" \
+  "${CONTINUATION_LANG_ARGS[@]}" \
   --model-name "$MODEL_NAME" \
   --flush-every "$FLUSH_EVERY" \
   --max-new-tokens "$MAX_NEW_TOKENS" \

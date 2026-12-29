@@ -13,7 +13,7 @@ import httpx
 import numpy as np
 import soundfile as sf
 
-from src.moss_chunkwise import main, parse_settings, select_reference_pair
+from src.moss_chunkwise import format_tts_input_text, main, parse_settings, select_reference_pair
 
 
 class MossBenchmarkTests(unittest.TestCase):
@@ -186,12 +186,12 @@ class MossBenchmarkTests(unittest.TestCase):
                 self.assertEqual(
                     json.loads(request.content)["extra_params"],
                     {
-                        "temperature": 1.1,
+                        "temperature": 1.0,
                         "top_p": 0.9,
                         "top_k": 50,
                         "audio_temperature": 1.1,
-                        "audio_top_p": 0.9,
-                        "audio_top_k": 50,
+                        "audio_top_p": 0.85,
+                        "audio_top_k": 30,
                         "audio_repetition_penalty": 1.1,
                     },
                 )
@@ -528,12 +528,12 @@ class MossBenchmarkTests(unittest.TestCase):
             self.settings.tts_url,
             ",".join(f"http://127.0.0.1:{p}" for p in range(8100, 8108)),
         )
-        self.assertEqual(self.settings.tts_temperature, 1.1)
+        self.assertEqual(self.settings.tts_temperature, 1.0)
         self.assertEqual(self.settings.tts_top_p, 0.9)
         self.assertEqual(self.settings.tts_top_k, 50)
         self.assertEqual(self.settings.audio_temperature, 1.1)
-        self.assertEqual(self.settings.audio_top_p, 0.9)
-        self.assertEqual(self.settings.audio_top_k, 50)
+        self.assertEqual(self.settings.audio_top_p, 0.85)
+        self.assertEqual(self.settings.audio_top_k, 30)
         self.assertEqual(self.settings.audio_repetition_penalty, 1.1)
         self.assertEqual(self.settings.cleanup_interval_seconds, 600)
 
@@ -634,7 +634,7 @@ class MossBenchmarkTests(unittest.TestCase):
             captured_extra_params,
             [
                 {
-                    "temperature": 1.1,
+                    "temperature": 1.0,
                     "top_p": 0.9,
                     "top_k": 50,
                     "audio_temperature": 1.3,
@@ -643,7 +643,7 @@ class MossBenchmarkTests(unittest.TestCase):
                     "audio_repetition_penalty": 1.15,
                 },
                 {
-                    "temperature": 1.1,
+                    "temperature": 1.0,
                     "top_p": 0.9,
                     "top_k": 50,
                 },
@@ -673,6 +673,27 @@ class MossBenchmarkTests(unittest.TestCase):
         settings = parse_settings(arguments)
         self.assertEqual(settings.datasets, ("medlineplus", "dataset with spaces"))
 
+
+
+    def test_cn_nospace_tags_and_language_continuation(self) -> None:
+        cn_msgs = [
+            {"people_id": 0, "text": "午休刷喜剧综艺；挺有意思。"},
+            {"people_id": 1, "text": "葱油饼真香！"},
+        ]
+        en_msgs = [
+            {"people_id": 0, "text": "Hello there."},
+            {"people_id": 1, "text": "Hi!"},
+        ]
+        self.assertEqual(
+            format_tts_input_text(cn_msgs, "CN", normalize=True),
+            "[S1]午休刷喜剧综艺，挺有意思。[S2]葱油饼真香！",
+        )
+        self.assertEqual(
+            format_tts_input_text(en_msgs, "EN", normalize=True),
+            "[S1] Hello there. [S2] Hi!",
+        )
+        self.assertIs(self.settings.continuation_cn, False)
+        self.assertIs(self.settings.continuation_en, True)
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,8 +16,8 @@ class ScriptEntrypointTests(unittest.TestCase):
     def test_moss_deployment_capacity_matches_both_stages(self) -> None:
         expected_arm_d_extra = {
             "audio_temperature": 1.1,
-            "audio_top_p": 0.9,
-            "audio_top_k": 50,
+            "audio_top_p": 0.85,
+            "audio_top_k": 30,
             "audio_repetition_penalty": 1.1,
         }
         config = yaml.safe_load(
@@ -33,7 +33,7 @@ class ScriptEntrypointTests(unittest.TestCase):
         sp0 = config["stages"][0]["default_sampling_params"]
         self.assertEqual(
             (sp0["temperature"], sp0["top_p"], sp0["top_k"], sp0["repetition_penalty"]),
-            (1.1, 0.9, 50, 1.0),
+            (1.0, 0.9, 50, 1.0),
         )
         self.assertEqual(sp0["extra_args"], expected_arm_d_extra)
 
@@ -51,7 +51,7 @@ class ScriptEntrypointTests(unittest.TestCase):
         sp0_1g = single_gpu_cfg["stages"][0]["default_sampling_params"]
         self.assertEqual(
             (sp0_1g["temperature"], sp0_1g["top_p"], sp0_1g["top_k"], sp0_1g["repetition_penalty"]),
-            (1.1, 0.9, 50, 1.0),
+            (1.0, 0.9, 50, 1.0),
         )
         self.assertEqual(sp0_1g["extra_args"], expected_arm_d_extra)
 
@@ -135,7 +135,7 @@ class ScriptEntrypointTests(unittest.TestCase):
             source = source.replace(
                 "DATASETS=()", 'DATASETS=("medlineplus" "dataset with spaces")', 1
             ).replace(
-                'OUTPUT_ROOT="chunkwise_data"', 'OUTPUT_ROOT="output with spaces"', 1
+                'OUTPUT_ROOT="${OUTPUT_ROOT:-chunkwise_data}"', 'OUTPUT_ROOT="output with spaces"', 1
             )
             entrypoint = scripts / "chunkwise"
             entrypoint.write_text(source, encoding="utf-8")
