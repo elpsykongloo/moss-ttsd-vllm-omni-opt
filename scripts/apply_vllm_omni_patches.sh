@@ -21,7 +21,7 @@ echo "Checking out upstream base commit $UPSTREAM_COMMIT in $TARGET_DIR ..."
 git -C "$TARGET_DIR" fetch origin "$UPSTREAM_COMMIT" 2>/dev/null || true
 git -C "$TARGET_DIR" checkout -B moss-ttsd-opt "$UPSTREAM_COMMIT"
 
-echo "Applying 4 MOSS-TTSD optimization patches ..."
+echo "Applying 5 MOSS-TTSD optimization patches ..."
 git -C "$TARGET_DIR" am "$PATCH_DIR"/000*.patch
 
 echo ""

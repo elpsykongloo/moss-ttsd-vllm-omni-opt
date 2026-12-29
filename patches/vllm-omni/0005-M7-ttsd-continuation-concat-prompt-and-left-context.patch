@@ -1,0 +1,359 @@
+From 3a6b3d8753063617f9be10738bf1a7b2f5785205 Mon Sep 17 00:00:00 2001
+From: elpsykongloo <yxchen5522@mails.jlu.edu.cn>
+Date: Tue, 29 Dec 2026 19:08:47 +0000
+Subject: [PATCH] M7: Official MOSS-TTSD two-speaker continuation concat
+ prompt, ref_silence_ms, and streaming left_context
+
+---
+ .../entrypoints/openai/protocol/audio.py      |  10 ++
+ .../openai/tts_adapters/moss_tts.py           | 108 +++++++++++++++++-
+ .../moss_tts/modeling_moss_tts_talker.py      |  22 +++-
+ .../stage_input_processors/moss_tts.py        |  54 ++++++---
+ 4 files changed, 175 insertions(+), 19 deletions(-)
+
+diff --git a/vllm_omni/entrypoints/openai/protocol/audio.py b/vllm_omni/entrypoints/openai/protocol/audio.py
+index 52d4d8e..72d5008 100644
+--- a/vllm_omni/entrypoints/openai/protocol/audio.py
++++ b/vllm_omni/entrypoints/openai/protocol/audio.py
+@@ -157,6 +157,16 @@ class OpenAICreateSpeechRequest(BaseModel):
+         description="Second reference audio for two-speaker dialogue (MOSS-TTSD). "
+         "URL, base64, or file URI. Ignored by single-speaker models.",
+     )
++    ref_text_2: str | None = Field(
++        default=None,
++        description="Transcript of second reference audio for two-speaker continuation (MOSS-TTSD).",
++    )
++    ref_silence_ms: float | None = Field(
++        default=None,
++        ge=0.0,
++        le=2000.0,
++        description="Optional silence gap (ms) inserted between ref_audio and ref_audio_2 in MOSS-TTSD continuation prompt.",
++    )
+     ambient_sound: str | None = Field(
+         default=None,
+         description="Sound description for ambient/effect synthesis (MOSS-SoundEffect). "
+diff --git a/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py b/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
+index b7d4227..8fec4b9 100644
+--- a/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
++++ b/vllm_omni/entrypoints/openai/tts_adapters/moss_tts.py
+@@ -234,6 +234,88 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+             resolve_keys.pop(0, None)
+         return references, resolve_keys
+ 
++    async def _encode_ttsd_concat_prompt(
++        self,
++        request: "OpenAICreateSpeechRequest",
++        proc: Any,
++        *,
++        has_inline_ref_audio: bool,
++        resolve_keys: dict[int, str],
++    ) -> Any:
++        """Encode concatenated [wav1, wav2] for MOSS-TTSD official continuation mode.
++
++        Matches OpenMOSS MOSS-TTSD-v1.0 README workflow:
++          concat_prompt_wav = torch.cat([wav1, wav2], dim=-1)
++          prompt_audio = processor.encode_audios_from_wav([concat_prompt_wav], target_sr)[0]
++        Cached in a bounded LRU keyed by (resolve_keys[0], resolve_keys[1]).
++        """
++        import torch
++        import torchaudio
++
++        silence_ms = float(getattr(request, "ref_silence_ms", None) or 0.0)
++        cache: dict[tuple[str | None, str | None, float], Any] = self.__dict__.setdefault(
++            "_ttsd_concat_ref_cache", {}
++        )
++        cache_key = (resolve_keys.get(0), resolve_keys.get(1), round(silence_ms, 1))
++        if cache_key[0] is not None and cache_key in cache:
++            return cache[cache_key]
++
++        snapshot = request._registered_voice_reference if not has_inline_ref_audio else None
++        if snapshot is not None:
++            wav1_raw, sr1 = await asyncio.to_thread(self.ctx.server._load_registered_reference, snapshot)
++        else:
++            wav1_raw, sr1, _ = await self._resolve_ref_audio(cast(str, request.ref_audio))
++
++        if request.ref_audio_2:
++            wav2_raw, sr2, _ = await self._resolve_ref_audio(cast(str, request.ref_audio_2))
++        else:
++            wav2_raw, sr2 = wav1_raw, sr1
++
++        def _encode_concat() -> Any:
++            target_sr = int(proc.model_config.sampling_rate)
++
++            def _to_mono_target(wav_in: Any, sr_in: int) -> torch.Tensor:
++                t = wav_in if isinstance(wav_in, torch.Tensor) else torch.as_tensor(wav_in, dtype=torch.float32)
++                t = t.to(dtype=torch.float32)
++                if t.ndim == 1:
++                    t = t.unsqueeze(0)
++                elif t.ndim == 2 and t.shape[0] > 1:
++                    t = t.mean(dim=0, keepdim=True)
++                if int(sr_in) != target_sr:
++                    t = torchaudio.functional.resample(t, int(sr_in), target_sr)
++                return t
++
++            w1 = _to_mono_target(wav1_raw, sr1)
++            w2 = _to_mono_target(wav2_raw, sr2)
++            if silence_ms > 0.0:
++                gap_samples = int(round(target_sr * silence_ms / 1000.0))
++                gap = torch.zeros((1, gap_samples), dtype=torch.float32)
++                concat_wav = torch.cat([w1, gap, w2], dim=-1)
++            else:
++                concat_wav = torch.cat([w1, w2], dim=-1)
++            with torch.no_grad():
++                codes = proc.encode_audios_from_wav([concat_wav], sampling_rate=target_sr)[0]
++            return codes.detach().cpu()
++
++        prompt_audio = await asyncio.to_thread(_encode_concat)
++        if cache_key[0] is not None:
++            if len(cache) >= 256:
++                cache.pop(next(iter(cache)))
++            cache[cache_key] = prompt_audio
++        return prompt_audio
++
++    @staticmethod
++    def _format_ttsd_continuation_prefix(ref_text: str, ref_text_2: str | None) -> str:
++        t1 = ref_text.strip()
++        if ref_text_2 and ref_text_2.strip():
++            t2 = ref_text_2.strip()
++            if not t1.startswith("[S1]"):
++                t1 = f"[S1] {t1}"
++            if not t2.startswith("[S2]"):
++                t2 = f"[S2] {t2}"
++            return f"{t1} {t2}"
++        return t1
++
+     def _bind_registered_reference(self, request: "OpenAICreateSpeechRequest") -> str | None:
+         if request._registered_voice_reference is not None:
+             return None
+@@ -530,6 +612,7 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+         # tokens and cols 1..n_vq are the delay-pattern audio code grid (mostly
+         # audio_pad_code outside the reference block).
+         fast = None
++        ttsd_ref_code_len = 0
+         if v == "local" and request.ref_text and request.ref_text.strip():
+             reference = user_kwargs.pop("reference")
+             user_kwargs["text"] = request.ref_text.strip() + " " + (request.input or "")
+@@ -540,6 +623,25 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+                 user_msg = proc.build_user_message(**user_kwargs)
+                 assistant_msg = proc.build_assistant_message(audio_codes_list=reference)
+                 batch = proc(conversations=[[user_msg, assistant_msg]], mode="continuation")
++        elif v == "ttsd" and request.ref_text and request.ref_text.strip():
++            prefix_text = self._format_ttsd_continuation_prefix(
++                request.ref_text, getattr(request, "ref_text_2", None)
++            )
++            user_kwargs["text"] = f"{prefix_text} {(request.input or '').strip()}".strip()
++            prompt_audio = await self._encode_ttsd_concat_prompt(
++                request,
++                proc,
++                has_inline_ref_audio=has_inline_ref_audio,
++                resolve_keys=resolve_keys,
++            )
++            ttsd_ref_code_len = int(prompt_audio.shape[0])
++
++            def _build_ttsd_cont_batch():
++                user_msg = proc.build_user_message(**user_kwargs)
++                assistant_msg = proc.build_assistant_message(audio_codes_list=[prompt_audio])
++                return proc(conversations=[[user_msg, assistant_msg]], mode="continuation")
++
++            batch = await asyncio.to_thread(_build_ttsd_cont_batch)
+         else:
+             def _build_gen_batch():
+                 user_msg = proc.build_user_message(**user_kwargs)
+@@ -561,8 +663,10 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+             # Only continuation has an assistant audio prefix. Generation's
+             # user-side reference conditions the talker, not the decoder.
+             params["meta"] = {"ref_code_len": int(reference[0].shape[0])}
++        elif ttsd_ref_code_len > 0:
++            params["meta"] = {"ref_code_len": ttsd_ref_code_len}
+         if request.max_new_tokens is not None:
+-            params["max_new_frames"] = [request.max_new_tokens]
++            params["max_new_frames"] = [int(request.max_new_tokens) + ttsd_ref_code_len]
+         if 0 in resolve_keys:
+             params["ref_audio_cache_key"] = resolve_keys[0]
+         if 1 in resolve_keys:
+@@ -716,6 +820,8 @@ class _MossTTSAdapterBase(ARTTSAdapter):
+             ("text_top_k", "top_k", int),
+         ):
+             val = req_extra.get(src_key)
++            if val is None:
++                val = req_extra.get(dst_attr)
+             if val is None:
+                 val = extra_args.get(src_key)
+             if val is not None:
+diff --git a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+index a9543f9..0c2793f 100644
+--- a/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
++++ b/vllm_omni/model_executor/models/moss_tts/modeling_moss_tts_talker.py
+@@ -633,7 +633,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+ 
+         return logits
+ 
+-    def _initial_state(self, prompt_ids: torch.Tensor) -> dict[str, Any]:
++    def _initial_state(self, prompt_ids: torch.Tensor, ref_code_len: int = 0) -> dict[str, Any]:
+         """Initialise the AR generation state machine from a prompt."""
+         if prompt_ids.numel() == 0:
+             return {
+@@ -654,8 +654,16 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+             matches = (prompt_cpu == self.audio_start_token_id).nonzero(as_tuple=True)[0]
+             if matches.numel() > 0:
+                 last_audio_start = int(matches[-1])
+-        is_audio = is_continuation and last_audio_start != -1
+-        audio_lengths = (seq_len - last_audio_start) if is_audio else 0
++        if is_continuation and last_audio_start != -1:
++            is_audio = True
++            audio_lengths = seq_len - last_audio_start
++        elif is_continuation and ref_code_len > 0:
++            # Prefix-cache or chunked-prefill skipped <|audio_start|>; recover exact continuation length.
++            is_audio = True
++            audio_lengths = int(ref_code_len) + 1
++        else:
++            is_audio = False
++            audio_lengths = 0
+         return {
+             "audio_lengths": int(audio_lengths),
+             "delayed_lengths": -1,
+@@ -719,7 +727,13 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
+         is_prefill = bool(info_dict.get("_omni_is_prefill", span_len > 1))
+ 
+         if is_prefill or is_first_call:
+-            audio_state = self._initial_state(input_ids)
++            _meta = info_dict.get("meta") or {}
++            _ref_len_raw = _meta.get("ref_code_len", 0) if isinstance(_meta, dict) else 0
++            if isinstance(_ref_len_raw, (list, tuple)):
++                _ref_len_raw = _ref_len_raw[0] if _ref_len_raw else 0
++            elif isinstance(_ref_len_raw, torch.Tensor):
++                _ref_len_raw = int(_ref_len_raw.reshape(-1)[0].item()) if _ref_len_raw.numel() else 0
++            audio_state = self._initial_state(input_ids, ref_code_len=int(_ref_len_raw or 0))
+             embeds = self.model.embed_tokens(input_ids)
+ 
+             ref_codes = (info_dict.get("codes", {}) or {}).get("ref")
+diff --git a/vllm_omni/model_executor/stage_input_processors/moss_tts.py b/vllm_omni/model_executor/stage_input_processors/moss_tts.py
+index aacb4f6..3ab8023 100644
+--- a/vllm_omni/model_executor/stage_input_processors/moss_tts.py
++++ b/vllm_omni/model_executor/stage_input_processors/moss_tts.py
+@@ -201,15 +201,28 @@ def _delay_step_one(
+     new_arr: np.ndarray | None,
+     is_finished: bool,
+     chunk_frames: int,
++    ref_delayed: torch.Tensor | None = None,
+ ) -> OmniPayloadStruct | None:
+     req_state = state.get(req_id)
+     if req_state is None:
++        raw_tail_init: list[np.ndarray] = []
++        total_raw_init = 0
++        nq_init = 0
++        pending_left_ctx = 0
++        if ref_delayed is not None and ref_delayed.numel() > 0:
++            ref_np = np.ascontiguousarray(ref_delayed.detach().cpu().numpy(), dtype=np.int64)
++            if ref_np.ndim == 2 and ref_np.shape[0] > 0:
++                raw_tail_init = [ref_np[r].copy() for r in range(ref_np.shape[0])]
++                total_raw_init = int(ref_np.shape[0])
++                nq_init = int(ref_np.shape[1])
++                pending_left_ctx = int(ref_np.shape[0])
+         req_state = {
+-            "raw_tail": [],
++            "raw_tail": raw_tail_init,
+             "ready_frames": [],
+-            "total_raw": 0,
+-            "nq": 0,
++            "total_raw": total_raw_init,
++            "nq": nq_init,
+             "emitted_any": False,
++            "pending_left_ctx": pending_left_ctx,
+         }
+         state[req_id] = req_state
+ 
+@@ -231,30 +244,33 @@ def _delay_step_one(
+ 
+     nq = req_state["nq"]
+     ready_frames: list[np.ndarray] = req_state["ready_frames"]
++    pending_left_ctx: int = req_state["pending_left_ctx"]
++    min_chunk_need = pending_left_ctx + chunk_frames if chunk_frames > 0 else 0
+ 
+     # Fast O(1) accumulation path: only drain raw_tail into ready_frames when
+     # finished, or when enough raw rows have arrived to potentially fill a
+-    # streaming chunk.
++    # streaming chunk (including the continuation left_context on chunk 0).
+     if is_finished:
+         _delay_drain_ready(req_state)
+     elif chunk_frames > 0 and req_state["total_raw"] > nq:
+         potential = len(ready_frames) + max(0, len(req_state["raw_tail"]) - nq + 1)
+-        if potential >= chunk_frames:
++        if potential >= min_chunk_need:
+             _delay_drain_ready(req_state)
+ 
+     if not is_finished:
+-        if chunk_frames <= 0 or len(ready_frames) < chunk_frames:
++        if chunk_frames <= 0 or len(ready_frames) < min_chunk_need:
+             return None
+-        emit_rows = ready_frames[:chunk_frames]
+-        del ready_frames[:chunk_frames]
+-        chunk_np = np.stack(emit_rows, axis=0)  # (chunk_frames, nq)
++        emit_rows = ready_frames[:min_chunk_need]
++        del ready_frames[:min_chunk_need]
++        req_state["pending_left_ctx"] = 0
++        chunk_np = np.stack(emit_rows, axis=0)  # (min_chunk_need, nq)
+         codec_flat: list[int] = np.ascontiguousarray(chunk_np.T).reshape(-1).tolist()
+         req_state["emitted_any"] = True
+         return OmniPayloadStruct(
+             codes=CodesStruct(audio=codec_flat),
+             meta=MetaStruct(
+                 req_id=[req_id],
+-                left_context_size=0,
++                left_context_size=pending_left_ctx,
+                 stream_finished=torch.tensor(False, dtype=torch.bool),
+                 finished=torch.tensor(False, dtype=torch.bool),
+             ),
+@@ -263,16 +279,18 @@ def _delay_step_one(
+ 
+     # Terminal flush
+     state.pop(req_id, None)
+-    if ready_frames:
++    if ready_frames and len(ready_frames) > pending_left_ctx:
+         chunk_np = np.stack(ready_frames, axis=0)  # (T_rem, nq)
+         codec_flat = np.ascontiguousarray(chunk_np.T).reshape(-1).tolist()
++        emit_left_ctx = pending_left_ctx
+     else:
+         codec_flat = []
++        emit_left_ctx = 0
+     return OmniPayloadStruct(
+         codes=CodesStruct(audio=codec_flat),
+         meta=MetaStruct(
+             req_id=[req_id],
+-            left_context_size=0,
++            left_context_size=emit_left_ctx,
+             stream_finished=torch.tensor(True, dtype=torch.bool),
+             finished=torch.tensor(True, dtype=torch.bool),
+         ),
+@@ -297,9 +315,13 @@ def talker2codec_delay_async_chunk(
+     if not hasattr(transfer_manager, "_moss_tts_state"):
+         transfer_manager._moss_tts_state = {}
+     state = transfer_manager._moss_tts_state
++    ref_delayed = None
++    if req_id not in state:
++        info = deserialize_additional_information(getattr(request, "additional_information", None))
++        ref_delayed = _continuation_reference(info)
+     new_arr = _delay_extract_rows(multimodal_output)
+     chunk_frames = _delay_chunk_frames(transfer_manager)
+-    return _delay_step_one(state, req_id, new_arr, bool(is_finished), chunk_frames)
++    return _delay_step_one(state, req_id, new_arr, bool(is_finished), chunk_frames, ref_delayed=ref_delayed)
+ 
+ 
+ def talker2codec_delay_async_chunk_batch(
+@@ -316,8 +338,12 @@ def talker2codec_delay_async_chunk_batch(
+     payloads: list[OmniPayloadStruct | None] = []
+     for output, request, finished in zip(pooling_outputs, requests, is_finished, strict=True):
+         req_id = _raw_request_id(request)
++        ref_delayed = None
++        if req_id not in state:
++            info = deserialize_additional_information(getattr(request, "additional_information", None))
++            ref_delayed = _continuation_reference(info)
+         new_arr = _delay_extract_rows(output)
+-        payloads.append(_delay_step_one(state, req_id, new_arr, bool(finished), chunk_frames))
++        payloads.append(_delay_step_one(state, req_id, new_arr, bool(finished), chunk_frames, ref_delayed=ref_delayed))
+     return payloads
+ 
+ 
+-- 
+2.43.0
+

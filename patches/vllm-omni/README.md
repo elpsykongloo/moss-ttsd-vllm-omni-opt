@@ -2,7 +2,7 @@
 
 - **Upstream repository**: [`vllm-project/vllm-omni`](https://github.com/vllm-project/vllm-omni)
 - **Base version / commit**: `v0.34.0` (`06a2882`)
-- **Footprint**: 10 files changed (`+3,543` / `-421` lines), Apache-2.0
+- **Footprint**: 11 files changed (`+3,704` / `-426` lines), Apache-2.0
 
 ## Patch Summary
 
@@ -18,6 +18,9 @@
    - Adds FP32 nucleus (`top_p`) filtering and strictly per-request `(capacity, n_vq, 32)` `int32` bitmask `audio_repetition_penalty` (`2 KB`/request, `uint32` bit-31 safe, `< 6e-8` max probability diff vs official `MOSS-TTSD-v1.0/inference_utils.py`).
 4. **`0004-M6-fix-mixed-window-seen-mask.patch`**
    - Fixes `update_seen_mask=any_rp` so `window=0` slots keep updating their bitmask when batched alongside windowed repetition-penalty requests.
+5. **`0005-M7-ttsd-continuation-concat-prompt-and-left-context.patch`**
+   - Adds `ref_text_2` and `ref_silence_ms` fields to `OpenAICreateSpeechRequest` and implements `_encode_ttsd_concat_prompt` (concatenated `[wav1, gap, wav2]` reference encoding with bounded LRU cache) plus `_format_ttsd_continuation_prefix` for official MOSS-TTSD two-speaker continuation mode.
+   - Recovers continuation `audio_lengths` via `ref_code_len` in `MossTTSDelayTalkerForGeneration._initial_state` when prefix caching or chunked prefill skips `<|audio_start|>`, and propagates `pending_left_ctx` (`left_context_size`) through streaming de-delay `talker2codec_delay_async_chunk[_batch]`.
 
 ## Apply Automatically
 
