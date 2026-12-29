@@ -32,7 +32,7 @@ stages:
     output_connectors:
       to_stage_1: shm
     default_sampling_params:
-      temperature: 1.1
+      temperature: 1.0
       top_p: 0.9
       top_k: 50
       max_tokens: 4096
@@ -40,8 +40,8 @@ stages:
       repetition_penalty: 1.0
       extra_args:
         audio_temperature: 1.1
-        audio_top_p: 0.9
-        audio_top_k: 50
+        audio_top_p: 0.85
+        audio_top_k: 30
         audio_repetition_penalty: 1.1
 
   - stage_id: 1
